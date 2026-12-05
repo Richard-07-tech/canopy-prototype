@@ -1,1368 +1,1080 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { MapContainer, TileLayer, useMapEvents, useMap } from "react-leaflet";
-import L from "leaflet";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { MapContainer, TileLayer, GeoJSON, CircleMarker, Popup, useMapEvents, useMap } from "react-leaflet";
+import type L from "leaflet";
 import {
   fetchHealth,
   fetchAgb,
-  fetchRegionCells,
+  fetchStates,
+  fetchCoverageGeoJson,
+  fetchStatesGeoJson,
+  getBiomassTileUrl,
   NetworkError,
-  OutsideStudyAreaError,
+  OutsideIndiaError,
+  OutsideCoverageError,
   NonForestError,
   BackendNotReadyError,
+  type ConfidenceTier,
   type HealthResponse,
   type AgbResponse,
-  type RegionCell,
-  type StudyRegion,
+  type StateRow,
 } from "./clientApi";
+import LandingPage from "./LandingPage";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 interface LayerState {
-  satellite: boolean;
   biomass: boolean;
-  studyBoundary: boolean;
+  coverage: boolean;
+  states: boolean;
+  satellite: boolean;
 }
 
 type SelectionError =
-  | { type: "outside"; message: string }
-  | { type: "non-forest"; message: string; gridLat: number; gridLon: number; distanceM: number }
+  | { type: "outside-india"; message: string; warnings: string[] }
+  | { type: "outside-coverage"; message: string; state?: string; warnings: string[] }
+  | { type: "non-forest"; message: string; state?: string; regionLabel?: string; warnings: string[] }
   | { type: "backend-not-ready"; message: string }
   | { type: "network"; message: string };
 
-type BackendStatus = "loading" | "healthy" | "unreachable" | "not-ready";
+type AppView = "explorer" | "landing";
+type SideTab = "inspector" | "states";
+type ThemeMode = "light" | "dark";
 
-// ─── Color Scale ──────────────────────────────────────────────────────────────
+const INDIA_CENTER: [number, number] = [22.2, 82.8];
+const INDIA_ZOOM = 5;
 
-function lerp(a: number, b: number, t: number) {
-  return Math.round(a + (b - a) * t);
-}
+const QUICK_JUMPS: { label: string; lat: number; lon: number; zoom: number }[] = [
+  { label: "All India", lat: 22.2, lon: 82.8, zoom: 5 },
+  { label: "Western Ghats", lat: 11.45, lon: 76.55, zoom: 8 },
+  { label: "North-East", lat: 25.6, lon: 93.6, zoom: 7 },
+  { label: "Western Himalaya", lat: 30.15, lon: 78.6, zoom: 8 },
+  { label: "Moist Deciduous", lat: 20.5, lon: 84.0, zoom: 7 },
+  { label: "Dry Deciduous", lat: 21.8, lon: 78.5, zoom: 7 },
+];
 
-/**
- * Restrained environmental palette: slate blue → teal → amber → terracotta.
- */
-function heatmapRGB(agb: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, (Number.isFinite(agb) ? agb : 0) / 150));
-  const stops: [number, number, number][] = [[49, 91, 120], [77, 146, 161], [111, 159, 134], [196, 161, 91], [189, 103, 77]];
-  const position = t * (stops.length - 1);
-  const index = Math.min(stops.length - 2, Math.floor(position));
-  const mix = position - index;
-  return [
-    lerp(stops[index][0], stops[index + 1][0], mix),
-    lerp(stops[index][1], stops[index + 1][1], mix),
-    lerp(stops[index][2], stops[index + 1][2], mix),
-  ];
-}
+// ─── Consistent 1.5px Stroke Icons (No Emoji) ─────────────────────────────────
 
-// ─── Components ───────────────────────────────────────────────────────────────
-
-function ColorScaleLegend() {
+function IconLayers({ className = "h-4 w-4" }: { className?: string }) {
   return (
-    <div className="biomass-legend">
-      <p className="text-[10px] font-medium uppercase tracking-widest text-white/75 mb-2">
-        Biomass density (Mg/ha)
-      </p>
-      <div
-        className="h-3 rounded-full w-full mb-1.5"
-        style={{
-          background:
-            "linear-gradient(to right, #315b78, #4d92a1, #6f9f86, #c4a15b, #bd674d)",
-        }}
-      />
-      <div className="flex justify-between">
-        <span className="text-[9px] text-white/60 font-mono">0</span>
-        <span className="text-[9px] text-white/60 font-mono">75</span>
-        <span className="text-[9px] text-white/60 font-mono">150+</span>
-      </div>
-    </div>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 12 12 17 22 12" />
+      <polyline points="2 17 12 22 22 17" />
+    </svg>
   );
 }
 
-interface StatCardProps {
-  label: string;
-  value: string;
-  unit: string;
-  sub?: string;
-  highlight?: boolean;
+function IconSun({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+    </svg>
+  );
 }
 
-function StatCard({ label, value, unit, sub, highlight }: StatCardProps) {
+function IconMoon({ className = "h-4 w-4" }: { className?: string }) {
   return (
-    <div
-      className={`rounded-xl p-5 border transition-all ${
-        highlight
-          ? "bg-[var(--color-primary)] border-[var(--color-primary)] text-white"
-          : "bg-white border-[var(--color-border)] text-[var(--color-foreground)]"
-      }`}
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+    </svg>
+  );
+}
+
+function IconAlert({ className = "h-3.5 w-3.5 shrink-0" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+      <line x1="12" y1="9" x2="12" y2="13" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
+    </svg>
+  );
+}
+
+function IconCrosshair({ className = "h-4 w-4" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <circle cx="12" cy="12" r="8" />
+      <line x1="12" y1="2" x2="12" y2="6" />
+      <line x1="12" y1="18" x2="12" y2="22" />
+      <line x1="2" y1="12" x2="6" y2="12" />
+      <line x1="18" y1="12" x2="22" y2="12" />
+    </svg>
+  );
+}
+
+function IconSearch({ className = "h-3.5 w-3.5" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <circle cx="11" cy="11" r="7" />
+      <line x1="21" y1="21" x2="16.65" y2="16.65" />
+    </svg>
+  );
+}
+
+// ─── Subcomponents ────────────────────────────────────────────────────────────
+
+function ConfidenceBadge({ tier, r2 }: { tier: ConfidenceTier; r2?: number | null }) {
+  const style =
+    tier === "Higher confidence"
+      ? { background: "var(--conf-high-bg)", color: "var(--conf-high-ink)", borderColor: "var(--conf-high-border)" }
+      : tier === "Medium confidence"
+      ? { background: "var(--conf-med-bg)", color: "var(--conf-med-ink)", borderColor: "var(--conf-med-border)" }
+      : { background: "var(--conf-low-bg)", color: "var(--conf-low-ink)", borderColor: "var(--conf-low-border)" };
+
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap"
+      style={style}
     >
-      <p
-        className={`text-xs font-medium uppercase tracking-widest mb-3 ${
-          highlight ? "text-white/70" : "text-[var(--color-muted-foreground)]"
-        }`}
-      >
-        {label}
-      </p>
-      <div className="flex items-baseline gap-2">
-        <span
-          className="font-mono text-3xl font-medium leading-none"
-          style={{ fontFamily: "var(--font-mono)" }}
-        >
-          {value}
-        </span>
-        <span
-          className={`text-xs ${highlight ? "text-white/60" : "text-[var(--color-muted-foreground)]"}`}
-        >
-          {unit}
-        </span>
-      </div>
-      {sub && (
-        <p
-          className={`text-xs mt-2 ${highlight ? "text-white/60" : "text-[var(--color-muted-foreground)]"}`}
-        >
-          {sub}
-        </p>
-      )}
-    </div>
+      <span>{tier}</span>
+      {r2 != null && <span className="font-mono-num opacity-80">R² {r2.toFixed(2)}</span>}
+    </span>
   );
 }
 
-interface LayerToggleProps {
-  layers: LayerState;
-  onChange: (key: keyof LayerState) => void;
-}
-
-function LayerToggleControl({ layers, onChange }: LayerToggleProps) {
-  const items: { key: keyof LayerState; label: string; color: string }[] = [
-    { key: "satellite", label: "Satellite", color: "#6B7280" },
-    { key: "biomass", label: "Biomass Heatmap", color: "#6f9f86" },
-    { key: "studyBoundary", label: "Study Area Zone", color: "#10B981" },
-  ];
-  return (
-    <div className="bg-white/95 backdrop-blur-sm rounded-xl p-3 shadow-lg border border-[var(--color-border)] w-48">
-      <p className="text-[10px] font-medium uppercase tracking-widest text-[var(--color-muted-foreground)] mb-3">
-        Layers
-      </p>
-      <div className="flex flex-col gap-2">
-        {items.map(({ key, label, color }) => (
-          <button
-            key={key}
-            onClick={() => onChange(key)}
-            className="flex items-center justify-between group"
-          >
-            <div className="flex items-center gap-2">
-              <div
-                className="w-2.5 h-2.5 rounded-full transition-opacity"
-                style={{
-                  backgroundColor: color,
-                  opacity: layers[key] ? 1 : 0.3,
-                }}
-              />
-              <span
-                className={`text-xs font-medium transition-colors ${
-                  layers[key]
-                    ? "text-[var(--color-foreground)]"
-                    : "text-[var(--color-muted-foreground)]"
-                }`}
-              >
-                {label}
-              </span>
-            </div>
-            <div
-              className={`w-8 h-4 rounded-full transition-colors relative ${
-                layers[key] ? "bg-[var(--color-primary)]" : "bg-gray-200"
-              }`}
-            >
-              <div
-                className={`absolute top-0.5 w-3 h-3 bg-white rounded-full shadow-sm transition-transform ${
-                  layers[key] ? "translate-x-4" : "translate-x-0.5"
-                }`}
-              />
-            </div>
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-// ─── Biomass Heatmap Canvas Overlay ──────────────────────────────────────────
-
-function BiomassHeatmapLayer({
-  visible,
-  cells,
-}: {
-  visible: boolean;
-  cells: RegionCell[];
-}) {
-  const map = useMap();
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  // Precompute intensity from actual data range
-  const renderData = useMemo(() => {
-    if (!cells.length) return [];
-    const values = cells
-      .map((c) => c.agb_mg_ha)
-      .filter((v): v is number => v !== null && Number.isFinite(v) && v >= 0);
-    if (!values.length) return [];
-    const sorted = [...values].sort((a, b) => a - b);
-    const p02 = sorted[Math.floor(sorted.length * 0.02)] ?? 0;
-    const p98 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.98))] ?? 0;
-    const range = Math.max(p98 - p02, 1);
-
-    return cells
-      .filter((c) => c.agb_mg_ha !== null && Number.isFinite(c.agb_mg_ha))
-      .map((c) => {
-        const agb = Math.max(0, c.agb_mg_ha!);
-        const intensity = Math.max(0, Math.min(1, (agb - p02) / range));
-        return { lat: c.lat, lon: c.lon, agb, intensity };
-      });
-  }, [cells]);
-
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !visible) return;
-    const size = map.getSize();
-    canvas.width = size.x;
-    canvas.height = size.y;
-    const ctx = canvas.getContext("2d")!;
-    ctx.clearRect(0, 0, size.x, size.y);
-    if (!renderData.length) return;
-
-    // Grid resolution is ~250m → roughly 0.0022° at this latitude
-    // Use a radius that creates slight overlap for visual continuity
-    const cellRadius = 0.0015;
-
-    // Pass 1: soft glow
-    ctx.globalCompositeOperation = "lighter";
-    for (const cell of renderData) {
-      const center = map.latLngToContainerPoint([cell.lat, cell.lon]);
-      const edge = map.latLngToContainerPoint([cell.lat, cell.lon + cellRadius * 2.5]);
-      const rpx = Math.abs(edge.x - center.x);
-      if (rpx < 1) continue;
-      const [cr, cg, cb] = heatmapRGB(cell.agb);
-      const glowAlpha = 0.08 + cell.intensity * 0.18;
-      const grad = ctx.createRadialGradient(center.x, center.y, 0, center.x, center.y, rpx);
-      grad.addColorStop(0, `rgba(${cr},${cg},${cb},${glowAlpha.toFixed(3)})`);
-      grad.addColorStop(0.5, `rgba(${cr},${cg},${cb},${(glowAlpha * 0.4).toFixed(3)})`);
-      grad.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(center.x, center.y, rpx, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Pass 2: sharp core cells, sorted low→high so hot cells render on top
-    ctx.globalCompositeOperation = "source-over";
-    const sorted = [...renderData].sort((a, b) => a.intensity - b.intensity);
-    for (const cell of sorted) {
-      const center = map.latLngToContainerPoint([cell.lat, cell.lon]);
-      const edge = map.latLngToContainerPoint([cell.lat, cell.lon + cellRadius]);
-      const rpx = Math.abs(edge.x - center.x);
-      if (rpx < 1) continue;
-      const [cr, cg, cb] = heatmapRGB(cell.agb);
-      const coreAlpha = 0.3 + cell.intensity * 0.55;
-      const grad = ctx.createRadialGradient(center.x, center.y, 0, center.x, center.y, rpx);
-      grad.addColorStop(0, `rgba(${cr},${cg},${cb},${coreAlpha.toFixed(3)})`);
-      grad.addColorStop(0.5, `rgba(${cr},${cg},${cb},${(coreAlpha * 0.5).toFixed(3)})`);
-      grad.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(center.x, center.y, rpx, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalCompositeOperation = "source-over";
-  }, [map, visible, renderData]);
-
-  useEffect(() => {
-    if (!visible) {
-      if (canvasRef.current) canvasRef.current.style.display = "none";
-      return;
-    }
-
-    let canvas = canvasRef.current;
-    if (!canvas) {
-      canvas = document.createElement("canvas");
-      canvas.className = "biomass-canvas";
-      canvas.style.cssText = "position:absolute;top:0;left:0;pointer-events:none;z-index:450;";
-      const biomassPane = map.getPane("biomass-overlay") ?? map.createPane("biomass-overlay", map.getContainer());
-      biomassPane.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:450;";
-      biomassPane.appendChild(canvas);
-      canvasRef.current = canvas;
-    }
-    canvas.style.display = "";
-
-    draw();
-    map.on("move zoom viewreset moveend zoomend resize", draw);
-    return () => {
-      map.off("move zoom viewreset moveend zoomend resize", draw);
-    };
-  }, [map, visible, draw]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      canvasRef.current?.remove();
-      canvasRef.current = null;
-    };
-  }, []);
-
-  return null;
-}
-
-// ─── Map Utilities ────────────────────────────────────────────────────────────
-
-function MapSizeSync() {
-  const map = useMap();
-
-  useEffect(() => {
-    const syncMapSize = () => map.invalidateSize({ pan: false, debounceMoveend: true });
-    const observer = new ResizeObserver(syncMapSize);
-    observer.observe(map.getContainer());
-    syncMapSize();
-    window.addEventListener("resize", syncMapSize);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", syncMapSize);
-    };
-  }, [map]);
-
-  return null;
-}
-
-/** Fits the map to the study region bounds on mount. */
-function FitStudyRegion({ bounds }: { bounds: StudyRegion }) {
-  const map = useMap();
-  useEffect(() => {
-    map.fitBounds(
-      [
-        [bounds.min_lat, bounds.min_lon],
-        [bounds.max_lat, bounds.max_lon],
-      ],
-      { padding: [20, 20], maxZoom: 12 }
-    );
-  }, [map, bounds]);
-  return null;
-}
-
-const DEFAULT_STUDY_REGION: StudyRegion = {
-  min_lat: 11.20,
-  max_lat: 11.90,
-  min_lon: 76.20,
-  max_lon: 76.90,
-};
-
-/**
- * Highlights the precomputed data coverage area with an emerald dashed boundary,
- * subtle illuminated tint, and corner boundary indicators.
- */
-function StudyAreaHighlight({
-  bounds,
-  visible,
-}: {
-  bounds: StudyRegion;
-  visible: boolean;
-}) {
-  const map = useMap();
-  const layerGroupRef = useRef<L.LayerGroup | null>(null);
-
-  useEffect(() => {
-    if (!visible) {
-      if (layerGroupRef.current) {
-        layerGroupRef.current.remove();
-        layerGroupRef.current = null;
-      }
-      return;
-    }
-
-    if (layerGroupRef.current) {
-      layerGroupRef.current.remove();
-    }
-
-    const group = L.layerGroup().addTo(map);
-    layerGroupRef.current = group;
-
-    const latLngBounds: L.LatLngBoundsExpression = [
-      [bounds.min_lat, bounds.min_lon],
-      [bounds.max_lat, bounds.max_lon],
-    ];
-
-    // Main highlight rectangle with glowing emerald dashed border and gentle tint
-    const rect = L.rectangle(latLngBounds, {
-      color: "#059669",
-      weight: 2.5,
-      dashArray: "10, 6",
-      fillColor: "#10B981",
-      fillOpacity: 0.08,
-      interactive: true,
-    });
-
-    rect.bindTooltip(
-      `<div style="font-family: var(--font-body, system-ui); padding: 4px 6px;">
-        <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 2px;">
-          <span style="width: 8px; height: 8px; border-radius: 50%; background: #10B981; display: inline-block;"></span>
-          <strong style="color: #34D399; font-size: 12px; letter-spacing: 0.5px;">ACTIVE STUDY REGION</strong>
-        </div>
-        <div style="font-size: 11px; color: #E2E8F0; font-weight: 500;">Nilgiri Biosphere Reserve</div>
-        <div style="font-family: monospace; font-size: 10px; color: #94A3B8; margin-top: 2px;">
-          ${bounds.min_lat.toFixed(2)}°–${bounds.max_lat.toFixed(2)}°N · ${bounds.min_lon.toFixed(2)}°–${bounds.max_lon.toFixed(2)}°E
-        </div>
-        <div style="font-size: 10px; color: #6EE7B7; margin-top: 4px;">
-          ✓ Click inside for live AGB & carbon estimation
-        </div>
-      </div>`,
-      { sticky: true, className: "study-area-tooltip", direction: "top" }
-    );
-
-    rect.addTo(group);
-
-    // 4 Corner boundary pins for high-precision geospatial aesthetic
-    const corners = [
-      { lat: bounds.max_lat, lon: bounds.min_lon, label: `NW (${bounds.max_lat}°N, ${bounds.min_lon}°E)` },
-      { lat: bounds.max_lat, lon: bounds.max_lon, label: `NE (${bounds.max_lat}°N, ${bounds.max_lon}°E)` },
-      { lat: bounds.min_lat, lon: bounds.min_lon, label: `SW (${bounds.min_lat}°N, ${bounds.min_lon}°E)` },
-      { lat: bounds.min_lat, lon: bounds.max_lon, label: `SE (${bounds.min_lat}°N, ${bounds.max_lon}°E)` },
-    ];
-
-    corners.forEach((c) => {
-      const marker = L.circleMarker([c.lat, c.lon], {
-        radius: 4,
-        color: "#059669",
-        weight: 2,
-        fillColor: "#FFFFFF",
-        fillOpacity: 1,
-      });
-      marker.bindTooltip(c.label, { permanent: false, direction: "auto", className: "corner-tooltip" });
-      marker.addTo(group);
-    });
-
-    return () => {
-      group.remove();
-      layerGroupRef.current = null;
-    };
-  }, [map, bounds, visible]);
-
-  return null;
-}
-
-/** Smoothly flies to the study area when triggered */
-function MapFlyTo({
-  trigger,
-  bounds,
-}: {
-  trigger: number;
-  bounds: StudyRegion | null;
-}) {
-  const map = useMap();
-  useEffect(() => {
-    if (trigger > 0 && bounds) {
-      map.flyToBounds(
-        [
-          [bounds.min_lat, bounds.min_lon],
-          [bounds.max_lat, bounds.max_lon],
-        ],
-        { padding: [40, 40], duration: 1.0, maxZoom: 11 }
-      );
-    }
-  }, [map, trigger, bounds]);
-  return null;
-}
-
-// ─── Map Click Handler ────────────────────────────────────────────────────────
-
-function MapClickHandler({
-  studyRegion,
-  onResult,
-  onError,
-  onLoading,
-}: {
-  studyRegion: StudyRegion | null;
-  onResult: (data: AgbResponse, clickLat: number, clickLon: number) => void;
-  onError: (error: SelectionError) => void;
-  onLoading: (loading: boolean) => void;
-}) {
+function MapClickHandler({ onSelect }: { onSelect: (lat: number, lon: number) => void }) {
   useMapEvents({
-    async click(e) {
-      const { lat, lng: lon } = e.latlng;
-
-      // Client-side bounds check
-      if (studyRegion) {
-        if (
-          lat < studyRegion.min_lat ||
-          lat > studyRegion.max_lat ||
-          lon < studyRegion.min_lon ||
-          lon > studyRegion.max_lon
-        ) {
-          onError({
-            type: "outside",
-            message: `Clicked point (${lat.toFixed(4)}°N, ${lon.toFixed(4)}°E) is outside the study area (${studyRegion.min_lat}–${studyRegion.max_lat}°N, ${studyRegion.min_lon}–${studyRegion.max_lon}°E). No data available.`,
-          });
-          return;
-        }
-      }
-
-      onLoading(true);
-      try {
-        const data = await fetchAgb(lat, lon);
-        onResult(data, lat, lon);
-      } catch (err) {
-        if (err instanceof OutsideStudyAreaError) {
-          onError({ type: "outside", message: err.message });
-        } else if (err instanceof NonForestError) {
-          onError({
-            type: "non-forest",
-            message: err.message,
-            gridLat: err.gridCellLat,
-            gridLon: err.gridCellLon,
-            distanceM: err.distanceToCellM,
-          });
-        } else if (err instanceof BackendNotReadyError) {
-          onError({ type: "backend-not-ready", message: err.message });
-        } else if (err instanceof NetworkError) {
-          onError({ type: "network", message: err.message });
-        } else {
-          onError({ type: "network", message: String(err) });
-        }
-      } finally {
-        onLoading(false);
-      }
+    click(e) {
+      onSelect(e.latlng.lat, e.latlng.lng);
     },
   });
   return null;
 }
 
-// ─── Selected Point Marker ────────────────────────────────────────────────────
-
-function SelectedMarker({ lat, lon }: { lat: number | null; lon: number | null }) {
+function MapFlyController({ target }: { target: { lat: number; lon: number; zoom: number; seq: number } | null }) {
   const map = useMap();
-  const markerRef = useRef<L.Marker | null>(null);
+  useEffect(() => {
+    if (!target) return;
+    map.flyTo([target.lat, target.lon], target.zoom, { duration: 0.65 });
+  }, [map, target]);
+  return null;
+}
 
+function AutoOpenMarker({
+  position,
+  children,
+}: {
+  position: [number, number];
+  children: React.ReactNode;
+}) {
+  const markerRef = useRef<L.CircleMarker | null>(null);
   useEffect(() => {
     if (markerRef.current) {
-      markerRef.current.remove();
-      markerRef.current = null;
+      markerRef.current.openPopup();
     }
-    if (lat === null || lon === null) return;
+  }, [position]);
 
-    const icon = L.divIcon({
-      html: `<div style="
-        width:16px;height:16px;border-radius:50%;
-        background:#6f9f86;border:3px solid white;
-        box-shadow:0 2px 8px rgba(0,0,0,0.4);
-      "></div>`,
-      iconSize: [16, 16],
-      iconAnchor: [8, 8],
-      className: "",
-    });
-
-    markerRef.current = L.marker([lat, lon], { icon }).addTo(map);
-    return () => {
-      markerRef.current?.remove();
-    };
-  }, [map, lat, lon]);
-
-  return null;
-}
-
-// ─── Region Data Loader (fetches /agb/region on viewport change) ──────────────
-
-function RegionDataLoader({
-  enabled,
-  onData,
-}: {
-  enabled: boolean;
-  onData: (cells: RegionCell[]) => void;
-}) {
-  const map = useMap();
-  const abortRef = useRef<AbortController | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const loadViewport = useCallback(() => {
-    if (!enabled) return;
-    abortRef.current?.abort();
-    const bounds = map.getBounds();
-    const viewport = {
-      minLat: bounds.getSouth(),
-      minLon: bounds.getWest(),
-      maxLat: bounds.getNorth(),
-      maxLon: bounds.getEast(),
-    };
-    fetchRegionCells(viewport, true)
-      .then((res) => onData(res.cells))
-      .catch(() => { /* silently ignore — heatmap just won't update */ });
-  }, [map, enabled, onData]);
-
-  // Debounced load on viewport change
-  const debouncedLoad = useCallback(() => {
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(loadViewport, 400);
-  }, [loadViewport]);
-
-  useEffect(() => {
-    if (!enabled) return;
-    loadViewport(); // initial load
-    map.on("moveend zoomend", debouncedLoad);
-    return () => {
-      map.off("moveend zoomend", debouncedLoad);
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, [map, enabled, loadViewport, debouncedLoad]);
-
-  return null;
-}
-
-// ─── Top Bar ──────────────────────────────────────────────────────────────────
-
-function TopBar({
-  health,
-  status,
-  onFocusRegion,
-}: {
-  health: HealthResponse | null;
-  status: BackendStatus;
-  onFocusRegion?: () => void;
-}) {
   return (
-    <header className="h-14 bg-white border-b border-[var(--color-border)] flex items-center px-5 gap-4 shrink-0 z-20">
-      {/* Logo */}
-      <div className="flex items-center gap-2 mr-2">
-        <div className="w-7 h-7 rounded-lg bg-[var(--color-primary)] flex items-center justify-center">
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="white"
-            strokeWidth="2"
-          >
-            <path d="M17 8C8 10 5.9 16.17 3.82 22" />
-            <path d="M9.09 9.91C7.17 12.58 5.56 14.16 2 16" />
-            <path d="M12 2a4 4 0 0 0 4 4c0-2.21-1.79-4-4-4z" />
-          </svg>
-        </div>
-        <span
-          className="font-display text-lg font-semibold text-[var(--color-foreground)] tracking-tight"
-          style={{ fontFamily: "var(--font-display)" }}
-        >
-          Canopy
-        </span>
-      </div>
-
-      <div className="w-px h-6 bg-[var(--color-border)]" />
-
-      {/* Region label with Active Study Area badge */}
-      <button
-        onClick={onFocusRegion}
-        className="flex items-center gap-2 px-2.5 py-1.5 -my-1 rounded-lg hover:bg-slate-100/80 transition-colors text-left cursor-pointer group"
-        title="Click to center map on study area"
+    <CircleMarker
+      ref={markerRef}
+      center={position}
+      radius={7}
+      pathOptions={{
+        color: "#ffffff",
+        fillColor: "#215a3f",
+        fillOpacity: 1,
+        weight: 2.5,
+      }}
+    >
+      <Popup
+        maxWidth={290}
+        minWidth={220}
+        autoPanPaddingTopLeft={[48, 56]}
+        autoPanPaddingBottomRight={[20, 74]}
       >
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          className="text-emerald-600 group-hover:scale-110 transition-transform"
-        >
-          <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
-          <circle cx="12" cy="10" r="3" />
-        </svg>
-        <span className="text-sm font-medium text-[var(--color-foreground)]">
-          Nilgiri Biosphere Reserve
-        </span>
-        <span className="text-[10px] font-semibold px-2 py-0.5 bg-emerald-50 text-emerald-800 rounded-full border border-emerald-200 flex items-center gap-1.5">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-          Active Study Area
-        </span>
-      </button>
-
-      {health && (
-        <div className="flex items-center gap-1.5 text-xs text-[var(--color-muted-foreground)] ml-1">
-          <span>·</span>
-          <span>{health.model_version}</span>
-          <span>·</span>
-          <span>{health.grid_resolution_m}m grid</span>
-        </div>
-      )}
-
-      <div className="ml-auto flex items-center gap-2">
-        {/* Backend status indicator */}
-        <div
-          className={`flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full ${
-            status === "healthy"
-              ? "bg-[var(--color-status-bg)] text-[var(--color-status)]"
-              : status === "loading"
-              ? "bg-[var(--color-muted)] text-[var(--color-muted-foreground)]"
-              : "bg-red-50 text-red-600"
-          }`}
-        >
-          <div
-            className={`w-1.5 h-1.5 rounded-full ${
-              status === "healthy"
-                ? "bg-[var(--color-accent)] animate-pulse"
-                : status === "loading"
-                ? "bg-[var(--color-muted-foreground)] animate-pulse"
-                : "bg-red-400"
-            }`}
-          />
-          {status === "healthy"
-            ? "Backend Connected"
-            : status === "loading"
-            ? "Connecting…"
-            : status === "unreachable"
-            ? "Backend Unreachable"
-            : "Backend Not Ready"}
-        </div>
-      </div>
-    </header>
-  );
-}
-
-// ─── Sidebar ──────────────────────────────────────────────────────────────────
-
-function Sidebar({
-  health,
-  selected,
-  clickLat,
-  clickLon,
-  selectionError,
-  onClearSelection,
-  pointLoading,
-  backendStatus,
-  onFocusRegion,
-}: {
-  health: HealthResponse | null;
-  selected: AgbResponse | null;
-  clickLat: number | null;
-  clickLon: number | null;
-  selectionError: SelectionError | null;
-  onClearSelection: () => void;
-  pointLoading: boolean;
-  backendStatus: BackendStatus;
-  onFocusRegion?: () => void;
-}) {
-  const hasSelection = selected !== null || selectionError !== null;
-
-  return (
-    <aside className="w-[360px] min-w-[320px] bg-[var(--color-background)] border-l border-[var(--color-border)] flex flex-col overflow-hidden shrink-0">
-      {/* Header */}
-      <div className="px-5 pt-5 pb-4 border-b border-[var(--color-border)]">
-        {hasSelection ? (
-          <div>
-            <button
-              onClick={onClearSelection}
-              className="flex items-center gap-1 text-xs text-[var(--color-muted-foreground)] hover:text-[var(--color-primary)] transition-colors mb-2"
-            >
-              <svg
-                width="12"
-                height="12"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-              >
-                <path d="M19 12H5M12 19l-7-7 7-7" />
-              </svg>
-              Back to region overview
-            </button>
-            <h2
-              className="text-base font-semibold"
-              style={{ fontFamily: "var(--font-display)" }}
-            >
-              {selected ? "Point Detail" : "No Data"}
-            </h2>
-            {clickLat !== null && clickLon !== null && (
-              <p className="text-xs text-[var(--color-muted-foreground)] mt-0.5 font-mono">
-                Clicked: {clickLat.toFixed(5)}°N, {clickLon.toFixed(5)}°E
-              </p>
-            )}
-          </div>
-        ) : (
-          <div>
-            <h2
-              className="text-base font-semibold"
-              style={{ fontFamily: "var(--font-display)" }}
-            >
-              Region Overview
-            </h2>
-            <p className="text-xs text-[var(--color-muted-foreground)] mt-0.5">
-              Nilgiri Biosphere Reserve · Western Ghats
-            </p>
-          </div>
-        )}
-      </div>
-
-      {/* Content */}
-      <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-3">
-        {/* Global error states */}
-        {backendStatus === "unreachable" && !hasSelection && (
-          <div className="rounded-xl p-5 border border-red-200 bg-red-50">
-            <div className="flex gap-3">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#DC2626" strokeWidth="2" className="shrink-0 mt-0.5">
-                <circle cx="12" cy="12" r="10" />
-                <line x1="15" y1="9" x2="9" y2="15" />
-                <line x1="9" y1="9" x2="15" y2="15" />
-              </svg>
-              <div>
-                <p className="text-sm font-medium text-red-800">Backend Unreachable</p>
-                <p className="text-xs text-red-600 mt-1">
-                  Cannot reach the API server. Please ensure the FastAPI backend is running.
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {backendStatus === "not-ready" && !hasSelection && (
-          <div className="rounded-xl p-5 border border-amber-200 bg-amber-50">
-            <div className="flex gap-3">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#D97706" strokeWidth="2" className="shrink-0 mt-0.5">
-                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-                <line x1="12" y1="9" x2="12" y2="13" />
-                <line x1="12" y1="17" x2="12.01" y2="17" />
-              </svg>
-              <div>
-                <p className="text-sm font-medium text-amber-800">Backend Data Not Ready</p>
-                <p className="text-xs text-amber-600 mt-1">
-                  The precomputed grid is still loading. Please wait and try again.
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Point loading skeleton */}
-        {pointLoading && (
-          <div className="flex flex-col gap-3">
-            {[...Array(4)].map((_, i) => (
-              <div
-                key={i}
-                className="rounded-xl p-5 border border-[var(--color-border)] bg-white animate-pulse"
-              >
-                <div className="h-2.5 bg-[var(--color-muted)] rounded w-24 mb-4" />
-                <div className="h-8 bg-[var(--color-muted)] rounded w-32" />
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Selection error states */}
-        {!pointLoading && selectionError?.type === "outside" && (
-          <div className="rounded-xl p-5 border border-amber-200 bg-amber-50/90 shadow-2xs">
-            <div className="flex gap-3">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#D97706" strokeWidth="2" className="shrink-0 mt-0.5">
-                <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
-                <line x1="9" y1="7" x2="15" y2="13" />
-                <line x1="15" y1="7" x2="9" y2="13" />
-              </svg>
-              <div className="flex-1">
-                <p className="text-sm font-semibold text-amber-900">Outside Study Area</p>
-                <p className="text-xs text-amber-800 mt-1.5 leading-relaxed">
-                  {selectionError.message}
-                </p>
-                <div className="mt-3 p-2.5 rounded-lg bg-white/80 border border-amber-200/80 text-xs text-amber-900 leading-relaxed">
-                  💡 Model predictions are only available within the <strong>green dashed Nilgiri study region</strong>.
-                </div>
-                {onFocusRegion && (
-                  <button
-                    onClick={onFocusRegion}
-                    className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg shadow-sm transition-colors cursor-pointer"
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <circle cx="12" cy="12" r="10" />
-                      <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
-                    </svg>
-                    Focus Study Area
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {!pointLoading && selectionError?.type === "non-forest" && (
-          <div className="rounded-xl p-5 border border-amber-200 bg-amber-50/80">
-            <div className="flex gap-3">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#92704C" strokeWidth="2" className="shrink-0 mt-0.5">
-                <path d="M17 8C8 10 5.9 16.17 3.82 22" />
-                <path d="M9.09 9.91C7.17 12.58 5.56 14.16 2 16" />
-                <line x1="4" y1="4" x2="20" y2="20" />
-              </svg>
-              <div>
-                <p className="text-sm font-semibold text-amber-900">Non-Forest Cell</p>
-                <p className="text-xs text-amber-700 mt-1.5 leading-relaxed">
-                  {selectionError.message}
-                </p>
-                <div className="mt-3 flex gap-4">
-                  <div>
-                    <p className="text-[10px] uppercase tracking-widest text-amber-600">Grid Cell</p>
-                    <p className="text-xs font-mono text-amber-800 mt-0.5">
-                      {selectionError.gridLat.toFixed(5)}°N, {selectionError.gridLon.toFixed(5)}°E
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] uppercase tracking-widest text-amber-600">Distance</p>
-                    <p className="text-xs font-mono text-amber-800 mt-0.5">
-                      {selectionError.distanceM.toFixed(0)} m
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {!pointLoading && selectionError?.type === "backend-not-ready" && (
-          <div className="rounded-xl p-5 border border-amber-200 bg-amber-50">
-            <p className="text-sm font-medium text-amber-800">Backend Data Not Ready</p>
-            <p className="text-xs text-amber-600 mt-1">{selectionError.message}</p>
-          </div>
-        )}
-
-        {!pointLoading && selectionError?.type === "network" && (
-          <div className="rounded-xl p-5 border border-red-200 bg-red-50">
-            <p className="text-sm font-medium text-red-800">Connection Error</p>
-            <p className="text-xs text-red-600 mt-1">{selectionError.message}</p>
-          </div>
-        )}
-
-        {/* Successful point selection */}
-        {!pointLoading && selected && (
-          <>
-            <StatCard
-              label="AGB"
-              value={selected.agb_mg_ha.toFixed(2)}
-              unit="Mg/ha"
-              sub="Above-Ground Biomass"
-              highlight={false}
-            />
-            <StatCard
-              label="Carbon Stock"
-              value={selected.carbon_tons_per_ha.toFixed(2)}
-              unit="tons C/ha"
-              sub="AGB × 0.47 (server-computed)"
-            />
-            <StatCard
-              label="CO₂ Equivalent"
-              value={selected.co2_equivalent_tons_per_ha.toFixed(2)}
-              unit="tons CO₂e/ha"
-              sub="Carbon × 3.67 (server-computed)"
-              highlight={true}
-            />
-
-            {/* Canopy & NDVI */}
-            <div className="rounded-xl p-4 border border-[var(--color-border)] bg-white">
-              <p className="text-xs font-medium uppercase tracking-widest text-[var(--color-muted-foreground)] mb-2">
-                Canopy Density
-              </p>
-              {selected.canopy_density_pct !== null ? (
-                <>
-                  <div className="flex items-baseline gap-2 mb-3">
-                    <span className="font-mono text-2xl font-medium" style={{ fontFamily: "var(--font-mono)" }}>
-                      {selected.canopy_density_pct.toFixed(1)}
-                    </span>
-                    <span className="text-xs text-[var(--color-muted-foreground)]">%</span>
-                  </div>
-                  <div className="h-2 rounded-full bg-[var(--color-muted)] overflow-hidden mb-1.5">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-[var(--color-chart-low)] via-[var(--color-chart-mid)] to-[var(--color-primary)]"
-                      style={{ width: `${Math.min(selected.canopy_density_pct, 100)}%` }}
-                    />
-                  </div>
-                  <div className="flex justify-between text-[10px] text-[var(--color-muted-foreground)]">
-                    <span>0%</span>
-                    <span>100%</span>
-                  </div>
-                </>
-              ) : (
-                <span className="text-sm text-[var(--color-muted-foreground)]">—</span>
-              )}
-            </div>
-
-            {selected.ndvi_canopy_proxy !== null && (
-              <div className="rounded-xl p-4 border border-[var(--color-border)] bg-white">
-                <p className="text-xs font-medium uppercase tracking-widest text-[var(--color-muted-foreground)] mb-2">
-                  NDVI Canopy Proxy
-                </p>
-                <span className="font-mono text-2xl font-medium" style={{ fontFamily: "var(--font-mono)" }}>
-                  {selected.ndvi_canopy_proxy.toFixed(4)}
-                </span>
-              </div>
-            )}
-
-            {/* Grid cell metadata */}
-            <div className="rounded-xl p-4 border border-[var(--color-border)] bg-white">
-              <p className="text-xs font-medium uppercase tracking-widest text-[var(--color-muted-foreground)] mb-3">
-                Matched Grid Cell
-              </p>
-              <div className="flex gap-4">
-                <div>
-                  <p className="text-[10px] uppercase tracking-widest text-[var(--color-muted-foreground)]">Cell Center</p>
-                  <p className="text-xs font-mono mt-0.5">
-                    {selected.grid_cell_lat.toFixed(5)}°N, {selected.grid_cell_lon.toFixed(5)}°E
-                  </p>
-                </div>
-                <div>
-                  <p className="text-[10px] uppercase tracking-widest text-[var(--color-muted-foreground)]">Distance</p>
-                  <p className="text-xs font-mono mt-0.5">{selected.distance_to_cell_m.toFixed(0)} m</p>
-                </div>
-              </div>
-            </div>
-
-            {/* AGB percentile gauge */}
-            <div className="rounded-xl p-4 border border-[var(--color-border)] bg-white">
-              <p className="text-xs font-medium uppercase tracking-widest text-[var(--color-muted-foreground)] mb-3">
-                AGB Relative Position
-              </p>
-              <div className="h-2 rounded-full bg-[var(--color-muted)] overflow-hidden mb-1.5">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-[var(--color-chart-low)] via-[var(--color-chart-mid)] to-[var(--color-primary)]"
-                  style={{ width: `${Math.min((selected.agb_mg_ha / 250) * 100, 100)}%` }}
-                />
-              </div>
-              <div className="flex justify-between text-[10px] text-[var(--color-muted-foreground)]">
-                <span>0 Mg/ha</span>
-                <span className="text-[var(--color-primary)] font-medium">
-                  {selected.agb_mg_ha.toFixed(1)} Mg/ha
-                </span>
-                <span>250+</span>
-              </div>
-            </div>
-          </>
-        )}
-
-        {/* Region overview (no selection) */}
-        {!pointLoading && !hasSelection && health && (
-          <>
-            {/* Active Study Area Coverage Card */}
-            <div className="rounded-xl p-4 border border-emerald-200 bg-emerald-50/70">
-              <div className="flex items-center justify-between mb-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
-                  <span className="text-[11px] font-bold text-emerald-950 uppercase tracking-wider">
-                    Active Study Area
-                  </span>
-                </div>
-                {onFocusRegion && (
-                  <button
-                    onClick={onFocusRegion}
-                    className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-1 cursor-pointer transition-colors"
-                  >
-                    Center Map
-                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <path d="M5 12h14M12 5l7 7-7 7" />
-                    </svg>
-                  </button>
-                )}
-              </div>
-              <p className="text-xs text-emerald-900/80 leading-relaxed mb-3">
-                Predictions are trained on high-resolution Sentinel, GEDI, and NASADEM data covering the <strong>Nilgiri Biosphere Reserve</strong>.
-              </p>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="bg-white/90 rounded-lg p-2.5 border border-emerald-100 shadow-2xs">
-                  <span className="text-[10px] uppercase tracking-wider text-emerald-700 block font-semibold">Latitude</span>
-                  <span className="font-mono font-medium text-emerald-950 text-xs">11.20°N – 11.90°N</span>
-                </div>
-                <div className="bg-white/90 rounded-lg p-2.5 border border-emerald-100 shadow-2xs">
-                  <span className="text-[10px] uppercase tracking-wider text-emerald-700 block font-semibold">Longitude</span>
-                  <span className="font-mono font-medium text-emerald-950 text-xs">76.20°E – 76.90°E</span>
-                </div>
-              </div>
-            </div>
-
-            <StatCard
-              label="Mean Forest AGB"
-              value={health.mean_forest_agb_mg_ha.toFixed(1)}
-              unit="Mg/ha"
-              sub="Average across all forest cells"
-              highlight={true}
-            />
-            {health.mean_forest_canopy_density_pct !== null && (
-              <StatCard
-                label="Mean Canopy Density"
-                value={health.mean_forest_canopy_density_pct.toFixed(1)}
-                unit="%"
-                sub="NDVI-derived canopy proxy"
-              />
-            )}
-            <StatCard
-              label="Forest Cells"
-              value={health.forest_cells.toLocaleString()}
-              unit="cells"
-              sub={`of ${health.total_cells.toLocaleString()} total grid cells`}
-            />
-            <StatCard
-              label="Grid Resolution"
-              value={String(health.grid_resolution_m)}
-              unit="meters"
-              sub="Precomputed cell spacing"
-            />
-
-            {/* Tip */}
-            <div className="rounded-xl p-4 border border-dashed border-[var(--color-border)] bg-[var(--color-muted)]/50">
-              <div className="flex gap-2.5">
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  className="text-[var(--color-muted-foreground)] mt-0.5 shrink-0"
-                >
-                  <circle cx="12" cy="12" r="10" />
-                  <line x1="12" y1="8" x2="12" y2="12" />
-                  <line x1="12" y1="16" x2="12.01" y2="16" />
-                </svg>
-                <p className="text-xs text-[var(--color-muted-foreground)] leading-relaxed">
-                  Click any point on the map to view local biomass, carbon stock,
-                  and canopy density from the precomputed grid.
-                </p>
-              </div>
-            </div>
-          </>
-        )}
-
-        {/* No health data and no error — still loading */}
-        {!pointLoading && !hasSelection && !health && backendStatus === "loading" && (
-          <div className="flex flex-col gap-3">
-            {[...Array(4)].map((_, i) => (
-              <div
-                key={i}
-                className="rounded-xl p-5 border border-[var(--color-border)] bg-white animate-pulse"
-              >
-                <div className="h-2.5 bg-[var(--color-muted)] rounded w-24 mb-4" />
-                <div className="h-8 bg-[var(--color-muted)] rounded w-32" />
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Footer */}
-      <div className="px-5 py-3 border-t border-[var(--color-border)] flex items-center justify-between">
-        <span className="text-[10px] text-[var(--color-muted-foreground)]">
-          Data: Sentinel-2 · Sentinel-1 · GEDI L4A
-        </span>
-        <span className="text-[10px] text-[var(--color-muted-foreground)]">
-          {health ? `Model: ${health.model_version}` : ""}
-        </span>
-      </div>
-    </aside>
+        {children}
+      </Popup>
+    </CircleMarker>
   );
 }
 
 // ─── Main App ─────────────────────────────────────────────────────────────────
 
-// Default center for the study region (used before health data loads)
-const DEFAULT_CENTER: [number, number] = [11.55, 76.55];
-const DEFAULT_ZOOM = 10;
-
 export default function App() {
-  // Backend state
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [backendStatus, setBackendStatus] = useState<BackendStatus>("loading");
-
-  // Map & selection state
-  const [selected, setSelected] = useState<AgbResponse | null>(null);
-  const [clickLat, setClickLat] = useState<number | null>(null);
-  const [clickLon, setClickLon] = useState<number | null>(null);
-  const [selectionError, setSelectionError] = useState<SelectionError | null>(null);
-  const [pointLoading, setPointLoading] = useState(false);
-  const [regionCells, setRegionCells] = useState<RegionCell[]>([]);
-
-  const [layers, setLayers] = useState<LayerState>({
-    satellite: true,
-    biomass: true,
-    studyBoundary: true,
+  const [view, setView] = useState<AppView>("explorer");
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    if (typeof window !== "undefined") {
+      const saved = window.localStorage.getItem("canopy-theme");
+      if (saved === "light" || saved === "dark") return saved;
+    }
+    return "light";
   });
 
-  const [focusTrigger, setFocusTrigger] = useState(0);
+  const [sideTab, setSideTab] = useState<SideTab>("inspector");
+  const [layersOpen, setLayersOpen] = useState(false);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [backendErr, setBackendErr] = useState<string | null>(null);
 
-  const handleFocusRegion = useCallback(() => {
-    setFocusTrigger((c) => c + 1);
-  }, []);
+  const [layers, setLayers] = useState<LayerState>({
+    biomass: true,
+    coverage: false,
+    states: true,
+    satellite: true,
+  });
 
-  // Fetch health on mount
+  const [coverageGeo, setCoverageGeo] = useState<any>(null);
+  const [statesGeo, setStatesGeo] = useState<any>(null);
+  const [statesList, setStatesList] = useState<StateRow[]>([]);
+  const [stateFilter, setStateFilter] = useState("");
+
+  const [clickedPos, setClickedPos] = useState<[number, number] | null>(null);
+  const [loadingAgb, setLoadingAgb] = useState(false);
+  const [agbData, setAgbData] = useState<AgbResponse | null>(null);
+  const [agbError, setAgbError] = useState<SelectionError | null>(null);
+  const [flyTarget, setFlyTarget] = useState<{ lat: number; lon: number; zoom: number; seq: number } | null>(null);
+
+  // Apply theme attribute
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem("canopy-theme", theme);
+  }, [theme]);
+
+  // Initial API fetches
   useEffect(() => {
     let active = true;
-    setBackendStatus("loading");
     fetchHealth()
-      .then((data) => {
-        if (!active) return;
-        setHealth(data);
-        setBackendStatus("healthy");
+      .then((h) => {
+        if (active) {
+          setHealth(h);
+          setBackendErr(null);
+        }
       })
       .catch((err) => {
-        if (!active) return;
-        if (err instanceof NetworkError) {
-          setBackendStatus("unreachable");
-        } else if (err instanceof BackendNotReadyError) {
-          setBackendStatus("not-ready");
-        } else {
-          setBackendStatus("unreachable");
-        }
+        if (active) setBackendErr(err instanceof Error ? err.message : "Backend unreachable");
       });
+
+    fetchStates()
+      .then((res) => {
+        if (active) setStatesList(res.states);
+      })
+      .catch(() => {});
+
+    fetchCoverageGeoJson()
+      .then((geo) => {
+        if (active) setCoverageGeo(geo);
+      })
+      .catch(() => {});
+
+    fetchStatesGeoJson()
+      .then((geo) => {
+        if (active) setStatesGeo(geo);
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
     };
   }, []);
 
-  const handleResult = useCallback((data: AgbResponse, lat: number, lon: number) => {
-    setSelected(data);
-    setClickLat(lat);
-    setClickLon(lon);
-    setSelectionError(null);
+  const handleMapClick = useCallback(async (lat: number, lon: number) => {
+    setClickedPos([lat, lon]);
+    setSideTab("inspector");
+    setLoadingAgb(true);
+    setAgbData(null);
+    setAgbError(null);
+
+    try {
+      const res = await fetchAgb(lat, lon);
+      setAgbData(res);
+    } catch (err) {
+      if (err instanceof OutsideIndiaError) {
+        setAgbError({ type: "outside-india", message: err.message, warnings: err.warnings });
+      } else if (err instanceof OutsideCoverageError) {
+        setAgbError({ type: "outside-coverage", message: err.message, state: err.state, warnings: err.warnings });
+      } else if (err instanceof NonForestError) {
+        setAgbError({
+          type: "non-forest",
+          message: err.message,
+          state: err.state,
+          regionLabel: err.regionLabel,
+          warnings: err.warnings,
+        });
+      } else if (err instanceof BackendNotReadyError) {
+        setAgbError({ type: "backend-not-ready", message: err.message });
+      } else if (err instanceof NetworkError) {
+        setAgbError({ type: "network", message: err.message });
+      } else {
+        setAgbError({ type: "network", message: err instanceof Error ? err.message : "Unexpected error" });
+      }
+    } finally {
+      setLoadingAgb(false);
+    }
   }, []);
 
-  const handleError = useCallback((error: SelectionError) => {
-    setSelected(null);
-    setSelectionError(error);
-  }, []);
+  // Expose window helper for automated checks / keyboard coordinate inspection
+  useEffect(() => {
+    (window as any).__canopyInspect = (lat: number, lon: number) => {
+      handleMapClick(lat, lon);
+      setFlyTarget({ lat, lon, zoom: 8, seq: Date.now() });
+    };
+    return () => {
+      delete (window as any).__canopyInspect;
+    };
+  }, [handleMapClick]);
 
-  const handleClearSelection = useCallback(() => {
-    setSelected(null);
-    setClickLat(null);
-    setClickLon(null);
-    setSelectionError(null);
-  }, []);
+  if (view === "landing") {
+    return <LandingPage onOpenExplorer={() => setView("explorer")} health={health} backendHealthy={Boolean(health)} />;
+  }
 
-  const handleLayerToggle = useCallback((key: keyof LayerState) => {
-    setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
+  const filteredStates = statesList.filter((s) =>
+    s.state.toLowerCase().includes(stateFilter.trim().toLowerCase())
+  );
 
-  const handleRegionData = useCallback((cells: RegionCell[]) => {
-    setRegionCells(cells);
-  }, []);
-
-  const studyRegion = health?.study_region ?? null;
-  const activeRegionBounds = studyRegion ?? DEFAULT_STUDY_REGION;
+  const treeCoverArea = health?.tree_cover_area_km2 ?? health?.forest_area_km2 ?? 437034;
+  const totalCarbon = health?.total_carbon_mt_c ?? 2449.6;
 
   return (
     <div
-      className="h-screen flex flex-col overflow-hidden"
-      style={{ background: "var(--color-background)" }}
+      className="flex h-screen w-screen flex-col overflow-hidden"
+      style={{ background: "var(--bg)", color: "var(--ink)" }}
     >
-      <TopBar health={health} status={backendStatus} onFocusRegion={handleFocusRegion} />
+      <a
+        href="#inspector-panel"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[1000] focus:rounded focus:px-3 focus:py-1.5 focus:text-xs"
+        style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+      >
+        Skip to inspector panel
+      </a>
 
-      <div className="dashboard-content flex flex-1 overflow-hidden">
-        {/* Map panel */}
-        <div className="map-panel flex-1 relative">
-          <MapContainer
-            center={DEFAULT_CENTER}
-            zoom={DEFAULT_ZOOM}
-            className="w-full h-full"
-            zoomControl={true}
+      {/* Top Navigation Bar */}
+      <header
+        className="flex h-13 shrink-0 items-center justify-between gap-3 border-b px-3.5 sm:px-5"
+        style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-semibold tracking-tight"
+            style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+            aria-hidden="true"
           >
-            <MapSizeSync />
-            {studyRegion && <FitStudyRegion bounds={studyRegion} />}
-            <StudyAreaHighlight
-              bounds={activeRegionBounds}
-              visible={layers.studyBoundary}
-            />
-            <MapFlyTo
-              trigger={focusTrigger}
-              bounds={activeRegionBounds}
-            />
-
-            {/* Base tile */}
-            {layers.satellite ? (
-              <TileLayer
-                url="https://{s}.google.com/vt/lyrs=s,h&x={x}&y={y}&z={z}"
-                maxZoom={20}
-                subdomains={["mt0", "mt1", "mt2", "mt3"]}
-                attribution='&copy; Google'
-              />
-            ) : (
-              <TileLayer
-                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                attribution='&copy; OpenStreetMap contributors'
-              />
-            )}
-
-            <BiomassHeatmapLayer
-              visible={layers.biomass}
-              cells={regionCells}
-            />
-            <RegionDataLoader
-              enabled={layers.biomass && backendStatus === "healthy"}
-              onData={handleRegionData}
-            />
-            <MapClickHandler
-              studyRegion={studyRegion}
-              onResult={handleResult}
-              onError={handleError}
-              onLoading={setPointLoading}
-            />
-            <SelectedMarker
-              lat={selected ? selected.grid_cell_lat : null}
-              lon={selected ? selected.grid_cell_lon : null}
-            />
-          </MapContainer>
-
-          {/* Floating Study Area Banner — top left (beside Leaflet zoom controls) */}
-          <div className="absolute top-3 left-14 z-[10] flex items-center gap-2.5 bg-white/95 backdrop-blur-md px-3.5 py-2 rounded-xl shadow-lg border border-emerald-200/90 pointer-events-auto">
-            <div className="relative flex items-center justify-center">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
-              <span className="absolute w-4 h-4 rounded-full bg-emerald-400/40 animate-ping" />
-            </div>
-            <div className="flex flex-col">
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs font-semibold text-slate-800">
-                  Nilgiri Study Area
-                </span>
-                <span className="text-[9px] font-bold px-1.5 py-0.2 bg-emerald-100 text-emerald-800 rounded">
-                  DATA READY
-                </span>
-              </div>
-              <span className="text-[10px] text-slate-500 font-mono">
-                11.20°–11.90°N · 76.20°–76.90°E
+            Cn
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-baseline gap-2">
+              <h1 className="truncate text-[15px] font-semibold tracking-[-0.015em]">Canopy India</h1>
+              <span
+                className="font-mono-num rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--surface-subtle)", color: "var(--ink-secondary)" }}
+              >
+                v5 · 250 m
               </span>
             </div>
-            <button
-              onClick={handleFocusRegion}
-              className="ml-1 px-2.5 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-95"
-              title="Center and fit map to active study area"
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                <circle cx="12" cy="12" r="10" />
-                <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
-              </svg>
-              Focus
-            </button>
-          </div>
-
-          {/* Layer toggle — top right, above all Leaflet panes */}
-          <div className="map-controls-overlay">
-            <LayerToggleControl layers={layers} onChange={handleLayerToggle} />
-          </div>
-
-          {/* Legend — bottom left */}
-          {layers.biomass && (
-            <div className="absolute bottom-6 left-3 z-[1000]">
-              <ColorScaleLegend />
-            </div>
-          )}
-
-          {/* Attribution */}
-          <div className="absolute bottom-1 right-24 z-[1000]">
-            <span className="text-[10px] text-white/70 bg-black/20 px-1.5 py-0.5 rounded backdrop-blur-sm">
-              ESA Sentinel-2 · GEDI L4A · NASADEM
-            </span>
+            <p className="hidden truncate text-[11px] sm:block" style={{ color: "var(--ink-muted)" }}>
+              6 regions · 111 tiles · {Math.round(treeCoverArea).toLocaleString()} km² mapped tree-cover area ·{" "}
+              {totalCarbon.toLocaleString()} Mt C
+            </p>
           </div>
         </div>
 
-        {/* Sidebar */}
-        <Sidebar
-          health={health}
-          selected={selected}
-          clickLat={clickLat}
-          clickLon={clickLon}
-          selectionError={selectionError}
-          onClearSelection={handleClearSelection}
-          pointLoading={pointLoading}
-          backendStatus={backendStatus}
-          onFocusRegion={handleFocusRegion}
-        />
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <span
+            className="hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium md:inline-flex"
+            style={{
+              background: health ? "var(--conf-high-bg)" : "var(--err-bg)",
+              color: health ? "var(--conf-high-ink)" : "var(--err-ink)",
+              borderColor: health ? "var(--conf-high-border)" : "var(--err-border)",
+            }}
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+            {health ? "API ready" : backendErr ? "API offline" : "Connecting"}
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+            className="ui-press inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium"
+            style={{
+              background: "var(--surface)",
+              borderColor: "var(--border-strong)",
+              color: "var(--ink-secondary)",
+            }}
+            aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+            title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+          >
+            {theme === "light" ? <IconMoon className="h-3.5 w-3.5" /> : <IconSun className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline">{theme === "light" ? "Dark" : "Light"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setView("landing")}
+            className="ui-press h-8 rounded-md border px-2.5 text-xs font-medium"
+            style={{
+              background: "var(--surface)",
+              borderColor: "var(--border-strong)",
+              color: "var(--ink-secondary)",
+            }}
+          >
+            Overview
+          </button>
+        </div>
+      </header>
+
+      {/* Main Split Workspace */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
+        {/* Map Canvas */}
+        <main className="relative h-[52vh] min-h-[340px] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1">
+          <MapContainer
+            center={INDIA_CENTER}
+            zoom={INDIA_ZOOM}
+            minZoom={4}
+            maxZoom={14}
+            className="h-full w-full"
+            preferCanvas={true}
+          >
+            {/* Base Map */}
+            {layers.satellite ? (
+              <TileLayer
+                attribution="Tiles &copy; Esri"
+                url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+              />
+            ) : theme === "light" ? (
+              <TileLayer
+                attribution="&copy; CARTO"
+                url="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png"
+              />
+            ) : (
+              <TileLayer
+                attribution="&copy; CARTO"
+                url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+              />
+            )}
+
+            {/* Biomass v5 COG Raster Tiles (Default ON) */}
+            {layers.biomass && (
+              <TileLayer url={getBiomassTileUrl()} opacity={0.86} maxNativeZoom={12} zIndex={20} />
+            )}
+
+            {/* GADM 4.1 State Boundaries */}
+            {layers.states && statesGeo && (
+              <GeoJSON
+                key={`states-${theme}-${layers.satellite}`}
+                data={statesGeo}
+                style={() => ({
+                  color: layers.satellite || theme === "dark" ? "#e2e8f0" : "#475569",
+                  weight: 0.9,
+                  opacity: layers.satellite ? 0.52 : 0.45,
+                  fillOpacity: 0,
+                })}
+                interactive={false}
+              />
+            )}
+
+            {/* Covered 1x1° Tile Footprints */}
+            {layers.coverage && coverageGeo && (
+              <GeoJSON
+                key="coverage-footprints"
+                data={coverageGeo}
+                style={() => ({
+                  color: "#d9823b",
+                  weight: 1.3,
+                  opacity: 0.85,
+                  fillColor: "#d9823b",
+                  fillOpacity: 0.08,
+                })}
+                interactive={false}
+              />
+            )}
+
+            <MapClickHandler onSelect={handleMapClick} />
+            <MapFlyController target={flyTarget} />
+
+            {/* Active Clicked Point + Popup */}
+            {clickedPos && (
+              <AutoOpenMarker position={clickedPos}>
+                <div className="text-xs" style={{ color: "var(--ink)" }}>
+                  {loadingAgb && (
+                    <div className="space-y-2 py-1">
+                      <div className="skeleton-bar h-3.5 w-32" />
+                      <div className="skeleton-bar h-6 w-44" />
+                      <div className="skeleton-bar h-3 w-48" />
+                    </div>
+                  )}
+
+                  {agbData && (
+                    <div className="space-y-2">
+                      {/* Compact readout on narrow phones so the map never clips; full readout is right below */}
+                      <div className="pr-5 sm:hidden">
+                        <div className="text-[12px] font-semibold leading-tight">{agbData.state}</div>
+                        <div className="font-mono-num mt-0.5 text-[12px] font-semibold">
+                          {agbData.agb_mg_ha} Mg/ha{" "}
+                          <span className="font-sans text-[11px] font-normal" style={{ color: "var(--ink-muted)" }}>
+                            (±{agbData.typical_error_mg_ha})
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="hidden space-y-2 sm:block">
+                      <div className="flex flex-wrap items-start justify-between gap-2 pr-5">
+                        <div>
+                          <div className="text-[13px] font-semibold leading-snug">{agbData.state}</div>
+                          <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            {agbData.region_label} · {agbData.tile_id}
+                          </div>
+                        </div>
+                        <ConfidenceBadge tier={agbData.confidence_tier} r2={agbData.loto_r2} />
+                      </div>
+
+                      <div
+                        className="rounded-md border px-2.5 py-2"
+                        style={{ background: "var(--surface-subtle)", borderColor: "var(--border)" }}
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-mono-num text-lg font-semibold leading-none">
+                            {agbData.agb_mg_ha} <span className="text-[11px] font-normal">Mg/ha</span>
+                          </span>
+                          <span className="font-mono-num text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                            {agbData.carbon_t_ha} t C · {agbData.co2e_t_ha} t CO₂e/ha
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+                          Typical error about ± {agbData.typical_error_mg_ha} Mg/ha (held-out tiles)
+                        </p>
+                        {agbData.model_spread_mg_ha != null && (
+                          <p className="mt-0.5 text-[10px]" style={{ color: "var(--ink-muted)" }}>
+                            Model spread across trees: ± {agbData.model_spread_mg_ha} Mg/ha
+                          </p>
+                        )}
+                      </div>
+
+                      <p className="text-[11px] leading-snug" style={{ color: "var(--ink-muted)" }}>
+                        {agbData.confidence_explanation}
+                      </p>
+
+                      {agbData.warnings.length > 0 && (
+                        <div
+                          className="space-y-1 rounded-md border px-2.5 py-2 text-[11px]"
+                          style={{
+                            background: "var(--warn-bg)",
+                            color: "var(--warn-ink)",
+                            borderColor: "var(--warn-border)",
+                          }}
+                        >
+                          {agbData.warnings.map((w, i) => (
+                            <div key={i} className="flex items-start gap-1.5">
+                              <IconAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              <span>{w}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      </div>
+                    </div>
+                  )}
+
+                  {agbError && (
+                    <div
+                      className="space-y-1 rounded-md border px-2.5 py-2 text-[11px]"
+                      style={{
+                        background: "var(--err-bg)",
+                        color: "var(--err-ink)",
+                        borderColor: "var(--err-border)",
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <IconAlert className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          {agbError.type === "outside-india"
+                            ? "Outside India"
+                            : agbError.type === "outside-coverage"
+                            ? `Outside covered tiles${agbError.state ? ` (${agbError.state})` : ""}`
+                            : agbError.type === "non-forest"
+                            ? "No tree cover here"
+                            : "Unable to sample point"}
+                        </span>
+                      </div>
+                      <p className="leading-snug">{agbError.message}</p>
+                    </div>
+                  )}
+                </div>
+              </AutoOpenMarker>
+            )}
+          </MapContainer>
+
+          {/* Floating Layer Drawer Trigger + Panel (clean on desktop & 390px phone) */}
+          <div className="pointer-events-auto absolute top-3 right-3 z-[400] flex flex-col items-end gap-2">
+            <button
+              type="button"
+              onClick={() => setLayersOpen((o) => !o)}
+              aria-expanded={layersOpen}
+              aria-controls="map-layers-popover"
+              className="ui-press inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium"
+              style={{
+                background: "var(--surface)",
+                borderColor: "var(--border-strong)",
+                color: "var(--ink)",
+                boxShadow: "var(--shadow-float)",
+              }}
+            >
+              <IconLayers className="h-3.5 w-3.5" />
+              <span>Layers &amp; Regions</span>
+            </button>
+
+            {layersOpen && (
+              <div
+                id="map-layers-popover"
+                className="popover-enter w-60 rounded-lg border p-3 text-xs"
+                style={{
+                  background: "var(--surface)",
+                  borderColor: "var(--border-strong)",
+                  color: "var(--ink)",
+                  boxShadow: "var(--shadow-float)",
+                }}
+              >
+                <div className="mb-2 text-[11px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                  Map layers
+                </div>
+                <div className="space-y-1.5">
+                  {(
+                    [
+                      ["biomass", "Biomass v5 tiles"],
+                      ["coverage", "Tile footprints (111)"],
+                      ["states", "State boundaries"],
+                      ["satellite", "Satellite base map"],
+                    ] as [keyof LayerState, string][]
+                  ).map(([key, label]) => (
+                    <label
+                      key={key}
+                      className="flex cursor-pointer items-center justify-between rounded px-1.5 py-1 hover:bg-black/5"
+                    >
+                      <span>{label}</span>
+                      <input
+                        type="checkbox"
+                        checked={layers[key]}
+                        onChange={() => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
+                        className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      />
+                    </label>
+                  ))}
+                </div>
+
+                <div
+                  className="mt-3 border-t pt-2.5 text-[11px] font-semibold"
+                  style={{ borderColor: "var(--border)", color: "var(--ink-secondary)" }}
+                >
+                  Jump to region
+                </div>
+                <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                  {QUICK_JUMPS.map((q) => (
+                    <button
+                      key={q.label}
+                      type="button"
+                      onClick={() => {
+                        if (q.label === "All India") {
+                          setClickedPos(null);
+                        }
+                        setFlyTarget({ lat: q.lat, lon: q.lon, zoom: q.zoom, seq: Date.now() });
+                        setLayersOpen(false);
+                      }}
+                      className="ui-press rounded-md border px-2 py-1 text-left text-[11px] font-medium"
+                      style={{
+                        background: "var(--surface-subtle)",
+                        borderColor: "var(--border)",
+                        color: "var(--ink)",
+                      }}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Floating Biomass Colour Scale Legend */}
+          <div
+            className="pointer-events-auto absolute bottom-3 left-3 z-[400] w-52 rounded-lg border px-3 py-2.5 sm:w-56"
+            style={{
+              background: "var(--surface)",
+              borderColor: "var(--border-strong)",
+              boxShadow: "var(--shadow-float)",
+            }}
+          >
+            <div className="mb-1.5 flex items-baseline justify-between">
+              <span className="text-[11px] font-semibold" style={{ color: "var(--ink)" }}>
+                Above-ground biomass
+              </span>
+              <span className="font-mono-num text-[10px]" style={{ color: "var(--ink-muted)" }}>
+                Mg/ha
+              </span>
+            </div>
+            <div
+              className="mb-1.5 h-2.5 w-full rounded-sm"
+              style={{
+                background: "linear-gradient(to right, #2d5868, #3b827d, #6ea37b, #b9ba65, #d9823b)",
+              }}
+            />
+            <div
+              className="font-mono-num flex justify-between text-[10px]"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              <span>0</span>
+              <span>60</span>
+              <span>125</span>
+              <span>190</span>
+              <span>250+</span>
+            </div>
+          </div>
+        </main>
+
+        {/* Right Side Panel (Inspector + States) */}
+        <aside
+          id="inspector-panel"
+          aria-label="Biomass inspector and state summaries"
+          className="flex w-full shrink-0 flex-col border-t lg:w-[410px] lg:border-t-0 lg:border-l"
+          style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          {/* Tabs */}
+          <div
+            role="tablist"
+            aria-label="Panel view"
+            className="grid shrink-0 grid-cols-2 border-b px-3 pt-2"
+            style={{ background: "var(--surface-subtle)", borderColor: "var(--border)" }}
+          >
+            <button
+              role="tab"
+              type="button"
+              aria-selected={sideTab === "inspector"}
+              onClick={() => setSideTab("inspector")}
+              className="ui-press border-b-2 pb-2.5 text-xs font-semibold"
+              style={{
+                borderColor: sideTab === "inspector" ? "var(--accent)" : "transparent",
+                color: sideTab === "inspector" ? "var(--accent)" : "var(--ink-muted)",
+              }}
+            >
+              Point Inspector
+            </button>
+            <button
+              role="tab"
+              type="button"
+              aria-selected={sideTab === "states"}
+              onClick={() => setSideTab("states")}
+              className="ui-press border-b-2 pb-2.5 text-xs font-semibold"
+              style={{
+                borderColor: sideTab === "states" ? "var(--accent)" : "transparent",
+                color: sideTab === "states" ? "var(--accent)" : "var(--ink-muted)",
+              }}
+            >
+              States ({statesList.length})
+            </button>
+          </div>
+
+          {/* Scrollable Panel Content */}
+          <div className="min-h-0 flex-1 overflow-y-auto p-4" aria-live="polite">
+            {sideTab === "inspector" ? (
+              <div className="space-y-4">
+                {!clickedPos && (
+                  <div
+                    className="rounded-lg border p-4 text-xs leading-relaxed"
+                    style={{ background: "var(--surface-subtle)", borderColor: "var(--border)" }}
+                  >
+                    <div className="mb-1.5 flex items-center gap-2 text-[13px] font-semibold">
+                      <IconCrosshair className="h-4 w-4 text-[var(--accent)]" />
+                      <span>Click any mapped cell on the map</span>
+                    </div>
+                    <p style={{ color: "var(--ink-secondary)" }}>
+                      Inspect 250 m above-ground biomass, carbon, CO₂e, typical held-out error, regional validation
+                      confidence, and steep-slope or partial-coverage warnings.
+                    </p>
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {[
+                        { name: "Kerala (Western Ghats)", lat: 11.0976, lon: 76.1648 },
+                        { name: "Odisha (Partial state)", lat: 20.5928, lon: 83.2143 },
+                        { name: "Uttarakhand (Steep >30°)", lat: 29.8679, lon: 78.853 },
+                      ].map((sample) => (
+                        <button
+                          key={sample.name}
+                          type="button"
+                          onClick={() => {
+                            handleMapClick(sample.lat, sample.lon);
+                            setFlyTarget({ lat: sample.lat, lon: sample.lon, zoom: 8, seq: Date.now() });
+                          }}
+                          className="ui-press rounded-md border px-2 py-1 text-[11px] font-medium"
+                          style={{
+                            background: "var(--surface)",
+                            borderColor: "var(--border-strong)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          Try {sample.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {loadingAgb && (
+                  <div className="space-y-3 py-2" aria-label="Loading biomass data">
+                    <div className="skeleton-bar h-5 w-40" />
+                    <div className="skeleton-bar h-20 w-full" />
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="skeleton-bar h-16 w-full" />
+                      <div className="skeleton-bar h-16 w-full" />
+                    </div>
+                  </div>
+                )}
+
+                {agbData && (
+                  <div className="space-y-4">
+                    {/* Location & Confidence Header */}
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-lg font-semibold tracking-[-0.015em]">{agbData.state}</h2>
+                        <ConfidenceBadge tier={agbData.confidence_tier} r2={agbData.loto_r2} />
+                      </div>
+                      <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                        {agbData.region_label} · Tile <span className="font-mono-num">{agbData.tile_id}</span> ·{" "}
+                        <span className="font-mono-num">
+                          {agbData.grid_cell_lat.toFixed(4)}°N, {agbData.grid_cell_lon.toFixed(4)}°E
+                        </span>
+                      </p>
+                      <p className="text-xs leading-snug" style={{ color: "var(--ink-secondary)" }}>
+                        {agbData.confidence_explanation}
+                      </p>
+                    </div>
+
+                    {/* Primary Biomass Metric Block (no nested cards) */}
+                    <div
+                      className="rounded-lg border p-4"
+                      style={{ background: "var(--surface-subtle)", borderColor: "var(--border)" }}
+                    >
+                      <div className="text-xs font-medium" style={{ color: "var(--ink-muted)" }}>
+                        Above-ground biomass
+                      </div>
+                      <div className="mt-1 flex items-baseline gap-2">
+                        <span className="font-mono-num text-[28px] font-semibold leading-none tracking-[-0.02em]">
+                          {agbData.agb_mg_ha}
+                        </span>
+                        <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                          Mg/ha
+                        </span>
+                      </div>
+                      <p className="mt-2 text-xs font-medium" style={{ color: "var(--ink)" }}>
+                        Typical error about ± {agbData.typical_error_mg_ha} Mg/ha (held-out tiles)
+                      </p>
+                      {agbData.model_spread_mg_ha != null && (
+                        <p className="mt-0.5 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                          Model spread across trees: ± {agbData.model_spread_mg_ha} Mg/ha (not true field error)
+                        </p>
+                      )}
+
+                      <div
+                        className="mt-3.5 grid grid-cols-2 gap-3 border-t pt-3"
+                        style={{ borderColor: "var(--border)" }}
+                      >
+                        <div>
+                          <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            Carbon density
+                          </div>
+                          <div className="font-mono-num mt-0.5 text-base font-semibold">
+                            {agbData.carbon_t_ha}{" "}
+                            <span className="text-[11px] font-normal" style={{ color: "var(--ink-muted)" }}>
+                              t C/ha
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            CO₂ equivalent
+                          </div>
+                          <div className="font-mono-num mt-0.5 text-base font-semibold">
+                            {agbData.co2e_t_ha}{" "}
+                            <span className="text-[11px] font-normal" style={{ color: "var(--ink-muted)" }}>
+                              t/ha
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Warnings */}
+                    {agbData.warnings.length > 0 && (
+                      <div
+                        className="space-y-1.5 rounded-lg border p-3 text-xs"
+                        style={{
+                          background: "var(--warn-bg)",
+                          color: "var(--warn-ink)",
+                          borderColor: "var(--warn-border)",
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 font-semibold">
+                          <IconAlert className="h-4 w-4 shrink-0" />
+                          <span>Interpretation warnings</span>
+                        </div>
+                        {agbData.warnings.map((w, i) => (
+                          <p key={i} className="leading-snug">
+                            {w}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Technical Metadata List */}
+                    <dl
+                      className="divide-y divide-[var(--border)] rounded-lg border text-xs"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      <div className="flex justify-between px-3 py-2">
+                        <dt style={{ color: "var(--ink-muted)" }}>Regional model</dt>
+                        <dd className="font-mono-num font-medium">{agbData.model_type}</dd>
+                      </div>
+                      <div className="flex justify-between px-3 py-2">
+                        <dt style={{ color: "var(--ink-muted)" }}>Held-out LOTO R²</dt>
+                        <dd className="font-mono-num font-medium">
+                          {agbData.loto_r2 != null ? agbData.loto_r2.toFixed(4) : "—"}
+                        </dd>
+                      </div>
+                      <div className="flex justify-between px-3 py-2">
+                        <dt style={{ color: "var(--ink-muted)" }}>1° block CV RMSE</dt>
+                        <dd className="font-mono-num font-medium">
+                          {agbData.typical_error_mg_ha} Mg/ha
+                        </dd>
+                      </div>
+                      {agbData.slope_deg != null && (
+                        <div className="flex justify-between px-3 py-2">
+                          <dt style={{ color: "var(--ink-muted)" }}>Terrain slope</dt>
+                          <dd className="font-mono-num font-medium">{agbData.slope_deg}°</dd>
+                        </div>
+                      )}
+                    </dl>
+                  </div>
+                )}
+
+                {agbError && (
+                  <div
+                    className="space-y-1.5 rounded-lg border p-3.5 text-xs"
+                    style={{
+                      background: "var(--err-bg)",
+                      color: "var(--err-ink)",
+                      borderColor: "var(--err-border)",
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 text-[13px] font-semibold">
+                      <IconAlert className="h-4 w-4 shrink-0" />
+                      <span>
+                        {agbError.type === "outside-india"
+                          ? "Outside India"
+                          : agbError.type === "outside-coverage"
+                          ? `Outside covered tiles${agbError.state ? ` (${agbError.state})` : ""}`
+                          : agbError.type === "non-forest"
+                          ? "No tree cover at this cell"
+                          : "Unable to sample coordinate"}
+                      </span>
+                    </div>
+                    <p className="leading-relaxed">{agbError.message}</p>
+                    <p className="pt-1 text-[11px] opacity-85">
+                      Tip: Toggle &ldquo;Tile footprints (111)&rdquo; in Layers &amp; Regions to see mapped boundaries.
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              /* States Table Tab */
+              <div className="space-y-3">
+                <div className="relative">
+                  <span
+                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    <IconSearch />
+                  </span>
+                  <input
+                    type="search"
+                    value={stateFilter}
+                    onChange={(e) => setStateFilter(e.target.value)}
+                    placeholder="Filter states or UTs..."
+                    aria-label="Filter states or union territories"
+                    className="w-full rounded-md border py-1.5 pr-3 pl-8 text-xs"
+                    style={{
+                      background: "var(--surface-subtle)",
+                      borderColor: "var(--border-strong)",
+                      color: "var(--ink)",
+                    }}
+                  />
+                </div>
+
+                <p className="text-[11px] leading-snug" style={{ color: "var(--ink-muted)" }}>
+                  Sorted by mapped tree-cover area. States below 80% tile coverage are greyed out and labelled{" "}
+                  <strong>within covered area only</strong>; only COMPLETE states reflect full state totals.
+                </p>
+
+                <div className="overflow-x-auto rounded-lg border" style={{ borderColor: "var(--border)" }}>
+                  <table className="w-full border-collapse text-left text-[11px]">
+                    <thead
+                      style={{
+                        background: "var(--surface-subtle)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <tr className="border-b" style={{ borderColor: "var(--border)" }}>
+                        <th className="px-2.5 py-2 font-semibold">State</th>
+                        <th className="px-2 py-2 text-right font-semibold">Tree-cover km²</th>
+                        <th className="px-2 py-2 text-right font-semibold">Carbon Mt C</th>
+                        <th className="px-2 py-2 text-right font-semibold">Cov</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border)]">
+                      {filteredStates.map((st) => {
+                        const isPartial = st.partial;
+                        const areaVal = st.tree_cover_area_km2 ?? st.forest_area_km2;
+                        return (
+                          <tr
+                            key={st.state}
+                            style={{
+                              color: isPartial ? "var(--ink-partial)" : "var(--ink)",
+                              background: isPartial ? "var(--surface-subtle)" : "var(--surface)",
+                              opacity: isPartial ? 0.84 : 1,
+                            }}
+                          >
+                            <td className="px-2.5 py-2">
+                              <div className="font-medium leading-tight">{st.state}</div>
+                              {st.status === "PARTIAL" && (
+                                <div className="mt-0.5 text-[10px] italic">within covered area only</div>
+                              )}
+                              {st.status === "UNCOVERED" && (
+                                <div className="mt-0.5 text-[10px] italic">not covered</div>
+                              )}
+                              {st.status === "COMPLETE" && (
+                                <div
+                                  className="mt-0.5 text-[10px] font-medium"
+                                  style={{ color: "var(--conf-high-ink)" }}
+                                >
+                                  full state covered
+                                </div>
+                              )}
+                            </td>
+                            <td className="font-mono-num px-2 py-2 text-right">
+                              {areaVal > 0 ? Math.round(areaVal).toLocaleString() : "—"}
+                            </td>
+                            <td className="font-mono-num px-2 py-2 text-right">
+                              {st.total_carbon_mt_c > 0 ? st.total_carbon_mt_c.toFixed(1) : "—"}
+                            </td>
+                            <td className="font-mono-num px-2 py-2 text-right">{st.coverage_pct.toFixed(1)}%</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Persistent Methods Note */}
+          <footer
+            className="shrink-0 border-t px-4 py-2.5 text-[11px] leading-snug"
+            style={{
+              background: "var(--surface-subtle)",
+              borderColor: "var(--border)",
+              color: "var(--ink-muted)",
+            }}
+          >
+            <strong style={{ color: "var(--ink-secondary)" }}>Methods:</strong> Above-ground biomass estimated from
+            GEDI + Sentinel-1/2 + terrain with random forests; not field-measured; counts all tree cover (may include
+            plantations); partial coverage of India.
+          </footer>
+        </aside>
       </div>
     </div>
   );

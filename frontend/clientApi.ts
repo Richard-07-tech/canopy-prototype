@@ -1,55 +1,78 @@
 /**
- * Client API for the FastAPI Biomass backend.
- *
- * All requests go through the single VITE_API_BASE_URL env var.
- * Error handling distinguishes four failure modes:
- *   - OutsideStudyAreaError  (HTTP 400)
- *   - NonForestError         (HTTP 422)
- *   - BackendNotReadyError   (HTTP 503)
- *   - NetworkError           (fetch itself failed)
+ * Client API for the Canopy India v5 FastAPI Biomass backend.
  */
 
 const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL;
-const API_BASE_URL = (RAW_BASE_URL ? String(RAW_BASE_URL).trim().replace(/\/+$/, "") : "") || "http://127.0.0.1:8000";
+export const API_BASE_URL =
+  (RAW_BASE_URL ? String(RAW_BASE_URL).trim().replace(/\/+$/, "") : "") || "http://127.0.0.1:8001";
 
 // ─── Error Types ──────────────────────────────────────────────────────────────
 
 export class NetworkError extends Error {
   constructor() {
-    super(`Cannot reach backend at ${API_BASE_URL || "(no URL configured)"} — is the server running?`);
+    super(`Cannot reach backend at ${API_BASE_URL} — check that the local API server is running.`);
     this.name = "NetworkError";
   }
 }
 
-export class OutsideStudyAreaError extends Error {
-  constructor(detail: string) {
-    super(detail);
-    this.name = "OutsideStudyAreaError";
+export class OutsideIndiaError extends Error {
+  warnings: string[];
+  constructor(message: string, warnings: string[] = []) {
+    super(message);
+    this.name = "OutsideIndiaError";
+    this.warnings = warnings;
+  }
+}
+
+export class OutsideCoverageError extends Error {
+  state?: string;
+  warnings: string[];
+  constructor(message: string, state?: string, warnings: string[] = []) {
+    super(message);
+    this.name = "OutsideCoverageError";
+    this.state = state;
+    this.warnings = warnings;
   }
 }
 
 export class NonForestError extends Error {
-  gridCellLat: number;
-  gridCellLon: number;
-  distanceToCellM: number;
+  gridCellLat?: number;
+  gridCellLon?: number;
+  distanceToCellM?: number;
+  regionLabel?: string;
+  state?: string;
+  warnings: string[];
 
-  constructor(detail: { message: string; grid_cell_lat: number; grid_cell_lon: number; distance_to_cell_m: number }) {
+  constructor(detail: {
+    message: string;
+    grid_cell_lat?: number;
+    grid_cell_lon?: number;
+    distance_to_cell_m?: number;
+    region_label?: string;
+    state?: string;
+    warnings?: string[];
+  }) {
     super(detail.message);
     this.name = "NonForestError";
     this.gridCellLat = detail.grid_cell_lat;
     this.gridCellLon = detail.grid_cell_lon;
     this.distanceToCellM = detail.distance_to_cell_m;
+    this.regionLabel = detail.region_label;
+    this.state = detail.state;
+    this.warnings = detail.warnings ?? [];
   }
 }
 
 export class BackendNotReadyError extends Error {
   constructor(detail: string) {
-    super(detail || "Backend data not ready — the grid may still be loading.");
+    super(detail || "Backend data not ready.");
     this.name = "BackendNotReadyError";
   }
 }
 
 // ─── Response Types ───────────────────────────────────────────────────────────
+
+export type ConfidenceTier = "Higher confidence" | "Medium confidence" | "Lower confidence";
 
 export interface StudyRegion {
   min_lat: number;
@@ -58,78 +81,120 @@ export interface StudyRegion {
   max_lon: number;
 }
 
+export interface RegionMeta {
+  region: string;
+  label: string;
+  model_type: string;
+  loto_r2: number;
+  loto_rmse: number;
+  cv_1deg_r2: number;
+  cv_1deg_rmse: number;
+  confidence_tier: ConfidenceTier;
+  confidence_explanation: string;
+}
+
 export interface HealthResponse {
   status: string;
+  mode: string;
   model_version: string;
   study_region: StudyRegion;
   grid_resolution_m: number;
-  total_cells: number;
-  forest_cells: number;
+  covered_tiles?: number;
+  tree_cover_area_km2?: number;
+  forest_area_km2?: number;
+  total_carbon_mt_c?: number;
+  total_co2e_mt?: number;
+  mean_tree_cover_agb_mg_ha?: number;
   mean_forest_agb_mg_ha: number;
-  mean_forest_canopy_density_pct: number | null;
-  mean_forest_ndvi_canopy_proxy: number | null;
+  total_cells?: number;
+  forest_cells?: number;
+  mean_forest_canopy_density_pct?: number | null;
+  mean_forest_ndvi_canopy_proxy?: number | null;
+  regions?: Record<string, RegionMeta>;
 }
 
 export interface AgbResponse {
   agb_mg_ha: number;
-  carbon_tons_per_ha: number;
-  co2_equivalent_tons_per_ha: number;
-  canopy_density_pct: number | null;
-  ndvi_canopy_proxy: number | null;
+  carbon_t_ha: number;
+  co2e_t_ha: number;
+  typical_error_mg_ha: number;
+  model_spread_mg_ha: number | null;
+  region: string;
+  region_label: string;
+  tile_id: string;
+  model_type: string;
+  state: string;
+  state_status: "COMPLETE" | "PARTIAL" | "UNCOVERED";
+  confidence_tier: ConfidenceTier;
+  confidence_explanation: string;
+  loto_r2: number | null;
+  loto_rmse: number | null;
+  cv_1deg_rmse: number | null;
+  slope_deg: number | null;
+  warnings: string[];
   grid_cell_lat: number;
   grid_cell_lon: number;
   distance_to_cell_m: number;
 }
 
-export interface RegionCell {
-  lat: number;
-  lon: number;
-  agb_mg_ha: number | null;
-  carbon_tons_per_ha: number | null;
-  co2_equivalent_tons_per_ha: number | null;
-  canopy_density_pct: number | null;
-  ndvi_canopy_proxy: number | null;
-  is_forest: boolean;
+export interface StateRow {
+  state: string;
+  state_area_km2: number;
+  tree_cover_area_km2: number;
+  forest_area_km2: number;
+  mean_agb_mg_ha: number;
+  total_carbon_mt_c: number;
+  total_co2e_mt: number;
+  coverage_pct: number;
+  status: "COMPLETE" | "PARTIAL" | "UNCOVERED";
+  partial: boolean;
 }
 
-export interface RegionResponse {
-  count: number;
-  bounds: StudyRegion;
-  cells: RegionCell[];
+export interface StatesResponse {
+  boundary_source: string;
+  total_states: number;
+  summary: {
+    forest_area_km2?: number;
+    total_carbon_mt_c?: number;
+    total_co2e_mt?: number;
+    agb_mean?: number;
+  };
+  states: StateRow[];
 }
 
 // ─── Fetch Helpers ────────────────────────────────────────────────────────────
 
-async function handleResponse<T>(_url: string, res: Response): Promise<T> {
+async function handleResponse<T>(res: Response): Promise<T> {
   if (res.ok) return res.json() as Promise<T>;
 
-  // Try to extract JSON detail from error responses
-  let body: any;
+  let body: any = null;
   try {
     body = await res.json();
   } catch {
     body = null;
   }
 
-  if (res.status === 400) {
-    const detail = typeof body?.detail === "string" ? body.detail : "Coordinate is outside the study region.";
-    throw new OutsideStudyAreaError(detail);
-  }
+  const detail = body?.detail;
+  const msg = typeof detail === "string" ? detail : detail?.message || res.statusText;
+  const warnings: string[] = Array.isArray(detail?.warnings) ? detail.warnings : [];
 
+  if (res.status === 400) {
+    throw new OutsideIndiaError(msg, warnings);
+  }
+  if (res.status === 404) {
+    throw new OutsideCoverageError(msg, detail?.state, warnings);
+  }
   if (res.status === 422) {
-    const detail = body?.detail;
-    if (detail && typeof detail === "object" && "message" in detail) {
+    if (detail && typeof detail === "object") {
       throw new NonForestError(detail);
     }
-    throw new OutsideStudyAreaError(typeof detail === "string" ? detail : "Unprocessable request.");
+    throw new NonForestError({ message: msg });
   }
-
   if (res.status === 503) {
-    const detail = typeof body?.detail === "string" ? body.detail : "";
-    throw new BackendNotReadyError(detail);
+    throw new BackendNotReadyError(msg);
   }
 
-  throw new Error(`API error ${res.status}: ${typeof body?.detail === "string" ? body.detail : res.statusText}`);
+  throw new Error(`API error ${res.status}: ${msg}`);
 }
 
 async function apiGet<T>(path: string): Promise<T> {
@@ -140,7 +205,7 @@ async function apiGet<T>(path: string): Promise<T> {
   } catch {
     throw new NetworkError();
   }
-  return handleResponse<T>(fullUrl, res);
+  return handleResponse<T>(res);
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -154,20 +219,18 @@ export function fetchAgb(lat: number, lon: number): Promise<AgbResponse> {
   return apiGet<AgbResponse>(`/agb?${params}`);
 }
 
-export interface ViewportBounds {
-  minLat: number;
-  minLon: number;
-  maxLat: number;
-  maxLon: number;
+export function fetchStates(): Promise<StatesResponse> {
+  return apiGet<StatesResponse>("/states");
 }
 
-export function fetchRegionCells(bounds: ViewportBounds, forestOnly = true): Promise<RegionResponse> {
-  const params = new URLSearchParams({
-    min_lat: String(bounds.minLat),
-    min_lon: String(bounds.minLon),
-    max_lat: String(bounds.maxLat),
-    max_lon: String(bounds.maxLon),
-    forest_only: String(forestOnly),
-  });
-  return apiGet<RegionResponse>(`/agb/region?${params}`);
+export function fetchCoverageGeoJson(): Promise<any> {
+  return apiGet<any>("/coverage");
+}
+
+export function fetchStatesGeoJson(): Promise<any> {
+  return apiGet<any>("/states/geojson");
+}
+
+export function getBiomassTileUrl(): string {
+  return `${API_BASE_URL}/tiles/{z}/{x}/{y}.png`;
 }
