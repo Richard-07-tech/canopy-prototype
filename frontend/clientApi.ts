@@ -1,5 +1,5 @@
 /**
- * Client API for the Canopy India v5 FastAPI Biomass backend.
+ * Single typed API client for the Canopy India v6 FastAPI Biomass backend.
  */
 
 const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL;
@@ -73,6 +73,8 @@ export class BackendNotReadyError extends Error {
 // ─── Response Types ───────────────────────────────────────────────────────────
 
 export type ConfidenceTier = "Higher confidence" | "Medium confidence" | "Lower confidence";
+export type TrainingDataStatus = "local_gedi" | "predicted_without_local_gedi";
+export type ExtrapolationFlag = "WITHIN_TRAINING_RANGE" | "EXTRAPOLATED" | "STRONGLY_EXTRAPOLATED" | null;
 
 export interface StudyRegion {
   min_lat: number;
@@ -93,10 +95,30 @@ export interface RegionMeta {
   confidence_explanation: string;
 }
 
+export interface RegionSummaryRow {
+  name: string;
+  label: string;
+  model_type: string;
+  loto_r2: number;
+  loto_rmse: number;
+  cv_1deg_rmse: number;
+  confidence_label: ConfidenceTier;
+  tiles: number;
+  gedi_tiles: number;
+  features_only_tiles: number;
+  has_local_gedi: boolean;
+  local_gedi_coverage: string;
+}
+
 export interface HealthResponse {
   status: string;
+  data_version?: string;
   mode: string;
   model_version: string;
+  cog_path?: string;
+  cog_found?: boolean;
+  tile_count?: number;
+  states_loaded?: number;
   study_region: StudyRegion;
   grid_resolution_m: number;
   covered_tiles?: number;
@@ -113,11 +135,37 @@ export interface HealthResponse {
   regions?: Record<string, RegionMeta>;
 }
 
+export interface AgbScaleError {
+  rmse: number;
+  pct: number;
+  n: number;
+  low_n: boolean;
+}
+
+export interface AgbErrorByScale {
+  cell_250m?: AgbScaleError;
+  block_1km?: AgbScaleError;
+  block_0p25deg?: AgbScaleError;
+  tile_1deg?: AgbScaleError;
+}
+
+export interface MetaScaleError {
+  rmse_mg_ha: number;
+  rmse_pct: number;
+  bias_mg_ha: number;
+  n_units: number;
+  low_n: boolean;
+}
+
+export type MetaScaleMap = Record<string, MetaScaleError>;
+
 export interface AgbResponse {
+  data_version?: string;
   agb_mg_ha: number;
   carbon_t_ha: number;
   co2e_t_ha: number;
   typical_error_mg_ha: number;
+  error_by_scale?: AgbErrorByScale;
   model_spread_mg_ha: number | null;
   region: string;
   region_label: string;
@@ -130,8 +178,12 @@ export interface AgbResponse {
   loto_r2: number | null;
   loto_rmse: number | null;
   cv_1deg_rmse: number | null;
+  training_data: TrainingDataStatus;
+  extrapolation_flag: ExtrapolationFlag;
   slope_deg: number | null;
+  level_note?: string;
   warnings: string[];
+  caveats: string[];
   grid_cell_lat: number;
   grid_cell_lon: number;
   distance_to_cell_m: number;
@@ -151,6 +203,7 @@ export interface StateRow {
 }
 
 export interface StatesResponse {
+  data_version?: string;
   boundary_source: string;
   total_states: number;
   summary: {
@@ -160,6 +213,82 @@ export interface StatesResponse {
     agb_mean?: number;
   };
   states: StateRow[];
+}
+
+export interface ReferenceComparisonRow {
+  n_tiles: number;
+  our_mean_agb_mg_ha: number | null;
+  gedi_unfiltered_mean_agb_mg_ha: number | null;
+  esa_cci_2020_mean_agb_mg_ha: number | null;
+  ratio_our_to_gedi_unfiltered: number | null;
+  ratio_gedi_unfiltered_to_esa: number | null;
+  ratio_our_to_esa: number | null;
+  pearson_r_vs_esa: number | null;
+}
+
+export interface ReferenceComparison {
+  data_version: string;
+  reference_product: string;
+  overall: ReferenceComparisonRow;
+  by_region: Record<string, ReferenceComparisonRow>;
+}
+
+export interface KnownBiasItem {
+  id: string;
+  summary: string;
+}
+
+export interface MetaResponse {
+  data_version: string;
+  sources: { name: string; role: string }[];
+  methods: string;
+  limitations: string[];
+  regions: RegionSummaryRow[];
+  confidence_rules: {
+    base_r2_cutoffs: Record<string, string>;
+    caps: Record<string, string>;
+  };
+  units: Record<string, string>;
+  caveats: string[];
+  error_basis?: string;
+  how_to_read?: string;
+  error_by_scale?: {
+    overall: MetaScaleMap;
+    by_region: Record<string, MetaScaleMap>;
+  };
+  reference_comparison?: ReferenceComparison;
+  level_caveat?: string;
+  known_biases?: KnownBiasItem[];
+}
+
+export interface RegionsResponse {
+  data_version: string;
+  total_regions: number;
+  regions: RegionSummaryRow[];
+}
+
+export interface StatsResponse {
+  data_version: string;
+  bbox: [number, number, number, number];
+  bbox_area_km2: number;
+  tree_cover_area_km2: number;
+  mean_agb_mg_ha: number;
+  total_carbon_mt_c: number;
+  total_co2e_mt: number;
+  mapped_tile_coverage_pct: number;
+  predicted_without_local_gedi_pct: number;
+  typical_error_at_this_scale?: {
+    scale_used: string;
+    region_used: string;
+    rmse_mg_ha: number | null;
+    rmse_pct: number | null;
+    basis: string;
+    low_n: boolean;
+  };
+  bias_not_removed_by_averaging?: boolean;
+  level_caveat?: string;
+  steep_extrapolated_share?: number;
+  caveats: string[];
 }
 
 // ─── Fetch Helpers ────────────────────────────────────────────────────────────
@@ -197,13 +326,22 @@ async function handleResponse<T>(res: Response): Promise<T> {
   throw new Error(`API error ${res.status}: ${msg}`);
 }
 
-async function apiGet<T>(path: string): Promise<T> {
+async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   const fullUrl = `${API_BASE_URL}${path}`;
   let res: Response;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) controller.abort();
+  const timeout = setTimeout(abort, 12000);
   try {
-    res = await fetch(fullUrl);
+    res = await fetch(fullUrl, { signal: controller.signal });
   } catch {
+    if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
     throw new NetworkError();
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
   }
   return handleResponse<T>(res);
 }
@@ -214,9 +352,9 @@ export function fetchHealth(): Promise<HealthResponse> {
   return apiGet<HealthResponse>("/health");
 }
 
-export function fetchAgb(lat: number, lon: number): Promise<AgbResponse> {
+export function fetchAgb(lat: number, lon: number, signal?: AbortSignal): Promise<AgbResponse> {
   const params = new URLSearchParams({ lat: String(lat), lon: String(lon) });
-  return apiGet<AgbResponse>(`/agb?${params}`);
+  return apiGet<AgbResponse>(`/agb?${params}`, signal);
 }
 
 export function fetchStates(): Promise<StatesResponse> {
@@ -229,6 +367,18 @@ export function fetchCoverageGeoJson(): Promise<any> {
 
 export function fetchStatesGeoJson(): Promise<any> {
   return apiGet<any>("/states/geojson");
+}
+
+export function fetchMeta(): Promise<MetaResponse> {
+  return apiGet<MetaResponse>("/meta");
+}
+
+export function fetchRegions(): Promise<RegionsResponse> {
+  return apiGet<RegionsResponse>("/regions");
+}
+
+export function fetchStats(bbox: [number, number, number, number]): Promise<StatsResponse> {
+  return apiGet<StatsResponse>(`/stats?bbox=${bbox.join(",")}`);
 }
 
 export function getBiomassTileUrl(): string {

@@ -8,14 +8,14 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/health': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-      '/agb': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
+      '/health': { target: 'http://127.0.0.1:8001', changeOrigin: true },
+      '/agb': { target: 'http://127.0.0.1:8001', changeOrigin: true },
+      '/states': { target: 'http://127.0.0.1:8001', changeOrigin: true },
+      '/coverage': { target: 'http://127.0.0.1:8001', changeOrigin: true },
+      '/tiles': { target: 'http://127.0.0.1:8001', changeOrigin: true },
+      '/meta': { target: 'http://127.0.0.1:8001', changeOrigin: true },
+      '/regions': { target: 'http://127.0.0.1:8001', changeOrigin: true },
+      '/stats': { target: 'http://127.0.0.1:8001', changeOrigin: true },
     },
   },
   build: {
