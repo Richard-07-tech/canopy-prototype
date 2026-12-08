@@ -1,0 +1,13 @@
+.git/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+frontend/node_modules/
+_bundle_test/
+tests/
+docs/
+benchmarks/
+backend/
+README.md
+DEPLOY.md

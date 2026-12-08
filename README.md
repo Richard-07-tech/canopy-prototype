@@ -1,185 +1,93 @@
-# 🌿 Canopy — Forest Biomass & Carbon Stock Monitoring System
+# Canopy — India Above-Ground Tree-Cover Biomass & Carbon Atlas
 
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![React](https://img.shields.io/badge/React-19-61DAFB.svg?logo=react&logoColor=black)](https://react.dev/)
-[![Vite](https://img.shields.io/badge/Vite-5-646CFF.svg?logo=vite&logoColor=white)](https://vitejs.dev/)
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB.svg?logo=python&logoColor=white)](https://python.org)
-[![Leaflet](https://img.shields.io/badge/Leaflet-1.9-199900.svg?logo=leaflet&logoColor=white)](https://leafletjs.com/)
+Canopy is an interactive map and API for **above-ground biomass (AGB)** of **tree cover** across India at nominal **250 m** resolution (with above-ground carbon = `0.47 × AGB` and CO₂e = `3.67 × C` derived). Models are trained per region with random forest / gradient boosting on **NASA GEDI L4A** footprints and **Sentinel-1/2 + terrain + climate** predictors.
 
-**Canopy** is an end-to-end geospatial monitoring platform for high-resolution **Aboveground Biomass (AGB)**, **Carbon Stock**, and **Canopy Density** estimation. Powered by multi-sensor satellite data and machine learning, Canopy provides interactive spatial exploration and point-level biomass predictions across the **Nilgiri Biosphere Reserve (Western Ghats)**.
-
----
-
-## 📌 Features
-
-- **Interactive Satellite Mapping**: High-performance Leaflet-based map with smooth layer toggling (Google Satellite imagery, biomass heatmap, and study area boundary).
-- **Active Study Area Highlighting**: Visible emerald dashed boundary box marking active data coverage (`11.20°N–11.90°N, 76.20°E–76.90°E`) with corner coordinates, interactive tooltips, and a **Focus Area** shortcut.
-- **Instant Point Estimation**: Click anywhere within the study region to retrieve localized aboveground biomass (Mg/ha), carbon stock (t/ha), CO₂ equivalent (t/ha), and canopy density percentage.
-- **Biomass Heatmap Layer**: Dynamic canvas-based rendering querying viewport cells from the precomputed spatial grid.
-- **Robust Error Discrimination**: Distinct, clear UI states for:
-  - Outside Study Area (with quick "Focus Study Area" navigation)
-  - Non-Forest Cells (with nearest forest distance in meters)
-  - Backend Status (loading, healthy, unreachable, not-ready)
-- **Precomputed Geospatial Grid**: Fast spatial indexing using `scipy.spatial.cKDTree` over 97,344 grid cells (64,753 active forest cells at 250m resolution).
+- **Coverage:** Partial coverage of India — **7 regions, 148 tiles** in the full v6 project (`546,934.2 km²` mapped tree cover, `2,822.06 Mt C`). This repository bundles the **14-tile v6 sample COG** (`data_sample/canopy_sample_cog.tif`) so the live API and UI work out of the box without fake data.
+- **Honesty & calibration:** **GEDI-calibrated, likely upper-range, not field-verified.** Independent global maps (ESA CCI Biomass 2020) agree on spatial pattern (`r ≈ 0.88` at 1° scale) but read roughly half the absolute level; GEDI itself reads ~1.8× ESA CCI.
+- **Team:** Richard Allen Doss (Sairam College of Engineering, Chennai) and Kailash Krishnamoorthy (Shiv Nadar University Chennai).
+- **Licence:** Licence: to be decided (no `LICENSE` file is currently included).
+- **Legacy v5 demo:** The previous v5 prototype is preserved on tag **`legacy-v5`**.
 
 ---
 
-## 🛰️ Data Sources & Methodology
-
-Canopy integrates five authoritative Earth observation datasets processed through the **Google Earth Engine (GEE)** Python API:
-
-| Dataset | Role | Source |
-| :--- | :--- | :--- |
-| **GEDI L4A** (`LARSE/GEDI/GEDI04_A_002`) | Ground-truth LiDAR Aboveground Biomass Density (AGBD) | NASA / GEE Catalog |
-| **Sentinel-2 SR** (`COPERNICUS/S2_SR_HARMONIZED`) | Optical surface reflectance (B2, B3, B4, B8, B11, B12 + NDVI) | Copernicus / ESA |
-| **Cloud Score+** (`GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED`) | QA cloud and cloud-shadow masking | Google Research |
-| **Sentinel-1 GRD** (`COPERNICUS/S1_GRD`) | C-band SAR backscatter (VV, VH polarizations) | Copernicus / ESA |
-| **NASADEM** (`NASA/NASADEM_HGT/001`) | High-resolution elevation and slope auxiliary features | NASA JPL |
-| **ESA WorldCover v200** (`ESA/WorldCover/v200`) | 10m land cover classification & forest mask | ESA |
-
-Predictions are generated using a validated Random Forest regressor (`v4_random_forest`) trained on coincident GEDI LiDAR footprints and multi-sensor features.
-
----
-
-## 🏗️ Project Architecture
-
-```
-canopy-prototype/
-├── frontend/                     # React + Vite dashboard
-│   ├── index.html                # Entry HTML document
-│   ├── App.tsx                   # Main dashboard UI, map layers & state
-│   ├── clientApi.ts              # Typed API client with error handling
-│   ├── index.css                 # Styling system, tokens & Leaflet fixes
-│   ├── vite.config.ts            # Vite build configuration with API proxy
-│   └── package.json              # Frontend dependencies
-│
-├── backend/                      # Python FastAPI service & ML pipeline
-│   ├── api/
-│   │   └── main.py               # FastAPI application, CORS & endpoints
-│   ├── config/
-│   │   └── config.yaml           # Study region bounds & pipeline config
-│   ├── data/
-│   │   └── processed/
-│   │       └── agb_grid.parquet  # Precomputed 250m AGB grid dataset
-│   ├── models/
-│   │   └── agb_model_final_v4.joblib # Trained production Random Forest model
-│   ├── scripts/                  # GEE acquisition, training & grid scripts
-│   └── requirements.txt          # Python dependencies
-│
-├── .env.example                  # Root environment template
-└── README.md                     # Documentation
+## Repository Layout
+```text
+├── api/
+│   ├── index.py            # FastAPI ASGI entrypoint (mounts under /api for Vercel, works directly too)
+│   ├── requirements.txt    # Minimal pinned runtime dependencies (Python 3.12+)
+│   ├── .env.example        # Backend environment variable defaults
+│   └── _app/               # v6/v7/v12 FastAPI app, zonal polygon/circle API, STRtree spatial index
+├── backend/
+│   └── Dockerfile          # Optional container deployment (Render / Fly.io / Cloud Run)
+├── data_sample/            # 14-tile v6 sample COG (31.77 MB), tile indices, flags, slope sample, reports
+├── frontend/               # React + Vite + TypeScript + Leaflet UI (Node 20.19+)
+├── vercel.json             # Single-project Vercel config (frontend/dist + /api/* rewrite)
+├── .python-version         # 3.12
+└── DEPLOY.md               # Vercel & Docker deployment details, bundle size, and limits
 ```
 
 ---
 
-## 🚀 Quick Start
+## Run Locally
 
-### 1. Prerequisites
+**Requirements:** Python **3.12+** and Node **20.19+** (tested on Python 3.14 / 3.12 and Node 24).
 
-- **Node.js**: v18+ and npm
-- **Python**: v3.11 or v3.12
-
-### 2. Backend Setup (FastAPI)
-
+### 1. Backend (port `8011`)
 ```bash
-cd backend
-
-# Create and activate a virtual environment
 python -m venv .venv
-# On Windows:
-.venv\Scripts\activate
-# On Linux/macOS:
-# source .venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Start the FastAPI server
-python -m uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
+# Windows: .\.venv\Scriptsctivate   |   macOS/Linux: source .venv/bin/activate
+pip install -r api/requirements.txt uvicorn
+uvicorn api.index:app --host 127.0.0.1 --port 8011
 ```
+Verify: `http://127.0.0.1:8011/api/health` (or `/api/docs`).
 
-The backend will initialize and load the precomputed grid and model:
-- API URL: `http://127.0.0.1:8000`
-- Swagger UI Documentation: `http://127.0.0.1:8000/docs`
-- Health check: `http://127.0.0.1:8000/health`
-
-### 3. Frontend Setup (React + Vite)
-
-In a new terminal window:
-
+### 2. Frontend (port `5173`)
 ```bash
 cd frontend
-
-# Install dependencies
-npm install
-
-# Start the Vite development server
-npm run dev
+npm ci
+VITE_API_BASE_URL=http://127.0.0.1:8011/api npm run dev
 ```
-
-Open **[http://127.0.0.1:5173](http://127.0.0.1:5173)** in your browser.
+*(In PowerShell: `$env:VITE_API_BASE_URL="http://127.0.0.1:8011/api"; npm run dev`.)*
 
 ---
 
-## 📡 API Endpoints
+## Environment Variables & Defaults
 
-### `GET /health`
-Returns service status, model version, region bounds, and summary statistics.
-```json
-{
-  "status": "healthy",
-  "model_version": "v4_random_forest",
-  "study_region": {
-    "min_lat": 11.2,
-    "max_lat": 11.9,
-    "min_lon": 76.2,
-    "max_lon": 76.9
-  },
-  "grid_resolution_m": 250,
-  "total_cells": 97344,
-  "forest_cells": 64753,
-  "mean_forest_agb_mg_ha": 59.07,
-  "mean_forest_canopy_density_pct": 79.7,
-  "mean_forest_ndvi_canopy_proxy": 0.7974
-}
-```
-
-### `GET /agb?lat={lat}&lon={lon}`
-Queries AGB and carbon stock for a specific coordinate inside the study region.
-- **200 OK**: Forest cell with biomass estimates
-- **400 Bad Request**: Point is outside the study area
-- **422 Unprocessable Entity**: Point is inside study area but non-forest (returns nearest forest distance)
-
-```json
-{
-  "agb_mg_ha": 57.07,
-  "carbon_tons_per_ha": 26.82,
-  "co2_equivalent_tons_per_ha": 98.44,
-  "canopy_density_pct": 87.3,
-  "ndvi_canopy_proxy": 0.8731,
-  "grid_cell_lat": 11.499558,
-  "grid_cell_lon": 76.499405,
-  "distance_to_cell_m": 81.33
-}
-```
-
-### `GET /agb/region?min_lat={}&min_lon={}&max_lat={}&max_lon={}&forest_only=true`
-Fetches precomputed grid cells within a bounding box for heatmap rendering.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CANOPY_DEV_SAMPLE` | `1` | Runs on the bundled 14-tile sample COG in `data_sample/`. Set `0` with `CANOPY_INDIA_DIR` for full 148-tile data. |
+| `CANOPY_ALLOW_NO_BOUNDARIES` | `1` | Runs without GADM 4.1 boundary files (adds explicit `"boundaries not loaded"` warnings). |
+| `CANOPY_SPATIAL_INDEX` | `1` | Enables Shapely 2 `STRtree` + COG block-skipping exact zonal queries (`0` = legacy linear scan). |
+| `CANOPY_MAX_REQUEST_BYTES` | `1048576` | 1 MiB cap on `POST` request bodies (`413 payload_too_large`). |
+| `GDAL_CACHEMAX` | `128` | Caps GDAL raster block cache (MB). |
+| `VITE_API_BASE_URL` | `/api` | Frontend API base URL (same-origin `/api` on Vercel). |
+| `VITE_SHOW_CONTACT_DETAILS` | `false` | Set `true` at build time to display team contact links on the landing page. |
 
 ---
 
-## ⚙️ Configuration
-
-Copy `.env.example` to `.env` or `frontend/.env`:
-
-```bash
-VITE_API_BASE_URL=http://127.0.0.1:8000
-```
-
-The frontend includes built-in proxying and fallback handling, ensuring seamless connectivity to the backend service.
+## Deployment
+- **Vercel (single project — frontend + `/api/*` Python function):** Configured via `vercel.json` (`buildCommand: cd frontend && npm ci && npm run build`, `outputDirectory: frontend/dist`, Python `3.12`). Import this repo in Vercel and click Deploy.
+- **Container / Render fallback:** Use `backend/Dockerfile` to host the API separately and set `VITE_API_BASE_URL=https://<your-api-host>/api` in Vercel.
+- Full details, bundle size (`258.05 MB` unzipped vs Vercel's `500 MB` Python limit), and latency measurements are in [DEPLOY.md](DEPLOY.md).
 
 ---
 
-## 📄 License
+## Data Not Included in This Repo
+- **Full 148-tile India v6 COG (`258 MB`), trained `.joblib` models, raw Earth Engine exports, and GEDI tables:** Not committed due to size; pipeline scripts and documentation live in `Richard-07-tech/canopy-V5`.
+- **GADM 4.1 India boundaries (`gadm41_IND_0.json`, `gadm41_IND_1.json`):** Excluded because GADM's licence prohibits redistribution (academic/non-commercial use only). Users running locally with boundaries must download them directly from `https://gadm.org/`.
 
-This project is licensed under the MIT License.
+---
+
+## Key Limitations
+- **Tree cover, not natural forest:** Uses ESA WorldCover class 10, which includes plantations, orchards, and agroforestry.
+- **Above-ground only:** Roots, deadwood, litter, and soil organic carbon are excluded.
+- **Steep Himalayan slopes (>30°):** Extrapolated beyond GEDI training slope limits; capped at `Lower confidence` with explicit warnings.
+- **Value compression:** Regression models tend to under-predict very high biomass and over-predict very low biomass at 250 m cell scale.
+- **Partial coverage:** Uncovered areas are never zero-filled; queries outside mapped tiles return `404`.
+
+---
+
+## Attributions
+- **Training & predictors:** NASA GEDI L4A, Copernicus Sentinel-1 & Sentinel-2 (+ Cloud Score+), ESA WorldCover, NASADEM, UCSB CHIRPS, ECMWF ERA5-Land; ESA CCI Biomass (independent cross-check only).
+- **Boundaries:** GADM 4.1 (fetched by users locally; not redistributed).
+- **Basemaps & photography:** OpenStreetMap, Humanitarian OpenStreetMap Team (HOT), Esri World Imagery, and forest hero photography by Paul Summers / Unsplash (credited in the UI footer).

@@ -4,7 +4,7 @@
 
 const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL;
 export const API_BASE_URL =
-  (RAW_BASE_URL ? String(RAW_BASE_URL).trim().replace(/\/+$/, "") : "") || "http://127.0.0.1:8001";
+  (RAW_BASE_URL ? String(RAW_BASE_URL).trim().replace(/\/+$/, "") : "") || "/api";
 
 // ─── Error Types ──────────────────────────────────────────────────────────────
 
@@ -111,6 +111,9 @@ export interface RegionSummaryRow {
 }
 
 export interface HealthResponse {
+  dev_sample?: boolean;
+  boundaries_loaded?: boolean;
+  sample_tiles?:string[];
   status: string;
   data_version?: string;
   mode: string;
@@ -383,4 +386,25 @@ export function fetchStats(bbox: [number, number, number, number]): Promise<Stat
 
 export function getBiomassTileUrl(): string {
   return `${API_BASE_URL}/tiles/{z}/{x}/{y}.png`;
+}
+
+export type AreaGeometry = {type:'Polygon'; coordinates:number[][][]} | {type:'MultiPolygon';coordinates:number[][][][]};
+export type AreaRequest = {geometry:AreaGeometry} | {lat:number;lon:number;radius_km:number};
+export interface AreaStats extends Omit<StatsResponse,'bbox_area_km2'|'mean_agb_mg_ha'|'steep_extrapolated_share'> {
+  geometry:AreaGeometry; dev_sample:boolean; shape_area_km2:number; mapped_area_km2:number;
+  covered_fraction:number; mean_agb_mg_ha:number|null; warnings:string[]; method:string;
+  estimate_label:string; confidence_tier:ConfidenceTier; extrapolated_coverage_pct:number;
+  steep_extrapolated_share:number|null; slope_share_basis:string;
+}
+export async function fetchAreaStats(request:AreaRequest,signal:AbortSignal):Promise<AreaStats>{
+ const controller=new AbortController();const cancel=()=>controller.abort();
+ signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)cancel();
+ const timeout=setTimeout(cancel,60000);
+ try{
+  const circle='radius_km' in request;
+  const res=await fetch(`${API_BASE_URL}/stats/${circle?'circle':'polygon'}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(circle?request:request.geometry),signal:controller.signal});
+  if(!res.ok){const body=await res.json().catch(()=>null);throw new Error(body?.detail?.message||`Area request failed (${res.status}).`);}
+  return await res.json();
+ }catch(error){if(signal.aborted)throw new DOMException('Cancelled','AbortError');if(controller.signal.aborted)throw new Error('Area analysis timed out. Try a smaller drawing.');if(error instanceof TypeError)throw new NetworkError();throw error;}
+ finally{clearTimeout(timeout);signal.removeEventListener('abort',cancel);}
 }

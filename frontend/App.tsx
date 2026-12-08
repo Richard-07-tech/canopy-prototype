@@ -1,3 +1,6 @@
+import AreaDrawing, {type DrawMode} from './components/AreaDrawing';
+import AreaResults from './components/AreaResults';
+import {fetchAreaStats,type AreaRequest,type AreaStats,type AreaGeometry} from './clientApi';
 import { AppleGlassNav, Brand, GlassInput, UtilityButton } from './components/Uilora';
 import { useState, useEffect, useCallback, useRef } from "react";
 import { MapContainer, TileLayer, GeoJSON, CircleMarker, Popup, useMapEvents, useMap } from "react-leaflet";
@@ -41,7 +44,7 @@ type SelectionError =
   | { type: "backend-not-ready"; message: string }
   | { type: "network"; message: string };
 
-type SideTab = "inspector" | "states" | "methods";
+type SideTab = "inspector" | "states" | "methods" | "area";
 type ThemeMode = "light" | "dark";
 
 const INDIA_CENTER: [number, number] = [22.0, 80.0];
@@ -156,6 +159,42 @@ function MapFlyController({ target }: { target: { lat: number; lon: number; zoom
   return null;
 }
 
+// Keep the country view quiet, then hand over to the familiar OSM map once the
+// reader zooms in far enough that city and town names are useful.
+const ATLAS_DETAIL_ZOOM = 7;
+function AtlasBase({ theme }: { theme: ThemeMode }) {
+  const map = useMap();
+  const [zoom, setZoom] = useState(map.getZoom());
+  useMapEvents({ zoomend: () => setZoom(map.getZoom()) });
+  const className = theme === "light" ? "canopy-atlas-light" : "canopy-atlas-dark";
+  const perf = { updateWhenZooming: false } as const;
+
+  if (zoom < ATLAS_DETAIL_ZOOM) {
+    return (
+      <TileLayer
+        key={`atlas-overview-${theme}`}
+        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, <a href="https://www.hotosm.org/">HOT</a>'
+        className={className}
+        url="https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png"
+        subdomains={["a", "b", "c"]}
+        maxNativeZoom={16}
+        {...perf}
+      />
+    );
+  }
+
+  return (
+    <TileLayer
+      key={`atlas-detail-${theme}`}
+      attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+      className={className}
+      url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+      maxNativeZoom={16}
+      {...perf}
+    />
+  );
+}
+
 function AutoOpenMarker({
   position,
   children,
@@ -206,6 +245,25 @@ export default function App() {
     return "dark";
   });
 
+  const [drawMode,setDrawMode]=useState<DrawMode>('point');
+  const [areaData,setAreaData]=useState<AreaStats|null>(null);
+  const [areaShape,setAreaShape]=useState<AreaGeometry|null>(null);
+  const [areaLoading,setAreaLoading]=useState(false);
+  const [areaError,setAreaError]=useState('');
+  const areaAbort=useRef<AbortController|null>(null);
+  const areaSeq=useRef(0);
+  const drawingFinishedAt=useRef(0);
+  const cancelArea=()=>{areaSeq.current++;areaAbort.current?.abort();setAreaLoading(false);};
+  const clearArea=()=>{cancelArea();setAreaData(null);setAreaShape(null);setAreaError('');};
+  const analyseArea=async(request:AreaRequest)=>{
+    drawingFinishedAt.current=Date.now();
+    areaAbort.current?.abort();const controller=new AbortController();areaAbort.current=controller;const seq=++areaSeq.current;
+    setAreaLoading(true);setAreaError('');setAreaData(null);setSideTab('area');setAreaShape('geometry' in request?request.geometry:null);
+    try{const data=await fetchAreaStats(request,controller.signal);if(seq!==areaSeq.current)return;setAreaData(data);setAreaShape(data.geometry);}
+    catch(error){if(seq!==areaSeq.current||controller.signal.aborted)return;setAreaError(error instanceof Error?error.message:'Area analysis failed.');}
+    finally{if(seq===areaSeq.current)setAreaLoading(false);}
+  };
+  useEffect(()=>()=>{areaSeq.current++;areaAbort.current?.abort();},[]);
   const [sideTab, setSideTab] = useState<SideTab>("inspector");
   const [layersOpen, setLayersOpen] = useState(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -223,7 +281,7 @@ export default function App() {
   const [scaleRegion, setScaleRegion] = useState<string>("overall");
   const querySequence = useRef(0);
   const pointAbort = useRef<AbortController | null>(null);
-  const liveRaster = health?.mode === "india_v6" || health?.mode === "india_v5";
+  const liveRaster = health?.mode === "india_v6";
 
   const [layers, setLayers] = useState<LayerState>({
     biomass: true,
@@ -345,8 +403,6 @@ export default function App() {
 
   const filteredStates = statesList.filter(s => s.state.toLowerCase().includes(stateFilter.trim().toLowerCase()) && (coverageFilter === 'ALL' || s.status === coverageFilter)).sort((a,b) => stateSort === 'name' ? a.state.localeCompare(b.state) : stateSort === 'carbon' ? b.total_carbon_mt_c-a.total_carbon_mt_c : (b.tree_cover_area_km2 ?? b.forest_area_km2)-(a.tree_cover_area_km2 ?? a.forest_area_km2));
 
-  const treeCoverArea = health?.tree_cover_area_km2 ?? health?.forest_area_km2 ?? null;
-  const totalCarbon = health?.total_carbon_mt_c ?? null;
   const dataVersionLabel = health?.data_version ? health.data_version.toUpperCase() : "V6";
 
   return (
@@ -367,7 +423,7 @@ export default function App() {
         className="workspace-header flex h-13 shrink-0 items-center justify-between gap-3 border-b px-3.5 sm:px-5"
         style={{ background: "var(--surface)", borderColor: "var(--border)" }}
       >
-        <div><Brand/><p className="workspace-title-data">{liveRaster && treeCoverArea != null && totalCarbon != null ? `Live ${dataVersionLabel} atlas · ${Math.round(treeCoverArea).toLocaleString()} km² · ${totalCarbon.toLocaleString()} Mt C (GEDI-calibrated, upper-range estimate; not field-verified)` : "Live atlas unavailable"}</p></div>
+        <div><Brand/></div>
         <AppleGlassNav activeTab="Analysis" items={[{name:'Project',href:'#home'},{name:'Analysis',href:'#analysis'},{name:'About us',href:'#about'}]}/>
 
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
@@ -414,16 +470,18 @@ export default function App() {
         </div>
       </header>
 
-      <div className="workspace-toolbar">
+      <nav aria-label="Workspace region selector" className="workspace-toolbar">
         <div className="workspace-context"><span className="context-dot"/> INDIA FOREST ATLAS <span className="toolbar-divider">/</span> <span>Biomass & carbon</span></div>
         <label className="region-select">Explore region<select aria-label="Explore region" defaultValue="All India" onChange={e=>{const q=QUICK_JUMPS.find(x=>x.label===e.target.value)!;setFlyTarget({...q,seq:Date.now()});}}>{QUICK_JUMPS.map(q=><option key={q.label}>{q.label}</option>)}</select></label>
-      </div>
+      </nav>
       {!liveRaster && <div className="connection-notice" role="status"><span>{backendErr ? `Cannot reach backend at ${API_BASE_URL} — check that the local API server is running.` : health ? `Backend at ${API_BASE_URL} is not serving the v6 India raster.` : `Connecting to the analysis service at ${API_BASE_URL}…`}</span><UtilityButton onClick={()=>setRetry(v=>v+1)}>Reconnect ↻</UtilityButton></div>}
+      {health?.dev_sample&&<div className="sample-notice" role="status">Development sample · {health.tile_count} tiles available. Draw near Western Ghats to try area analysis. State summaries describe the full published V6 coverage, not this sample.</div>}
       {rasterError && liveRaster && <div className="connection-notice" role="status">Some biomass tiles could not load. Point queries remain available.<UtilityButton onClick={()=>{setRasterError(false);setRetry(v=>v+1);}}>Retry</UtilityButton></div>}
       {/* Main Split Workspace */}
       <div className="workspace-split flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
         {/* Map Canvas */}
         <main className="workspace-map relative h-[52vh] min-h-[340px] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1">
+          <h1 className="sr-only">Canopy India Forest Biomass and Carbon Atlas</h1>
           <MapContainer
             center={INDIA_CENTER}
             zoom={INDIA_ZOOM}
@@ -432,27 +490,18 @@ export default function App() {
             className="h-full w-full"
             preferCanvas={true}
           >
-            {/* Base Map */}
+            {/* Quiet OSM overview; classic OSM place names appear from zoom 7. */}
             {layers.satellite ? (
               <TileLayer
+                key="satellite-base"
                 attribution="Tiles &copy; Esri"
                 url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
               />
-            ) : theme === "light" ? (
-              <TileLayer
-                attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-                className="canopy-atlas-light"
-                url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-              />
             ) : (
-              <TileLayer
-                attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-                className="canopy-atlas-dark"
-                url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-              />
+              <AtlasBase theme={theme} />
             )}
 
-            {/* Biomass v5 COG Raster Tiles (Default ON) */}
+            {/* Biomass v6 COG Raster Tiles (Default ON) */}
             {layers.biomass && liveRaster && (
               <TileLayer url={getBiomassTileUrl()} opacity={0.78} maxNativeZoom={12} zIndex={20} eventHandlers={{tileerror:()=>setRasterError(true)}} />
             )}
@@ -534,7 +583,9 @@ export default function App() {
               />
             )}
 
-            <MapClickHandler onSelect={handleMapClick} />
+            {drawMode==='point'&&<MapClickHandler onSelect={(lat,lon)=>{if(Date.now()-drawingFinishedAt.current>400)handleMapClick(lat,lon);}} />}
+            <AreaDrawing mode={drawMode} onMode={mode=>{setDrawMode(mode);if(mode!=='point'){clearArea();setClickedPos(null);setSideTab('area');setLayersOpen(false);}}} onComplete={analyseArea} onClear={clearArea} disabled={!liveRaster}/>
+            {areaShape&&<GeoJSON key={JSON.stringify(areaShape)} data={areaShape} interactive={false} style={{color:'#e3f5bc',weight:2.5,fillColor:'#b4d68b',fillOpacity:.1}}/>}
             <MapFlyController target={flyTarget} />
 
             {/* Active Clicked Point + Popup */}
@@ -835,9 +886,10 @@ export default function App() {
           <div
             role="tablist"
             aria-label="Panel view"
-            className="grid shrink-0 grid-cols-3 border-b px-3 pt-2"
+            className="grid shrink-0 grid-cols-4 border-b px-3 pt-2"
             style={{ background: "var(--surface-subtle)", borderColor: "var(--border)" }}
           >
+            <UtilityButton role="tab" aria-selected={sideTab==='area'} onClick={()=>setSideTab('area')} className="area-tab" style={{color:sideTab==='area'?'var(--accent)':'var(--ink-muted)',borderColor:sideTab==='area'?'var(--accent)':'transparent'}}>Area</UtilityButton>
             <UtilityButton
               role="tab"
               type="button"
@@ -881,7 +933,7 @@ export default function App() {
 
           {/* Scrollable Panel Content */}
           <div className="min-h-0 flex-1 overflow-y-auto p-4" aria-live="polite">
-            {sideTab === "inspector" ? (
+            {sideTab === "area" ? <AreaResults data={areaData} loading={areaLoading} error={areaError} onAnalyse={analyseArea} onCancel={cancelArea} onExample={()=>{setDrawMode('point');setFlyTarget({lat:11.45,lon:76.45,zoom:11,seq:Date.now()});analyseArea({lat:11.45,lon:76.45,radius_km:5});}}/> : sideTab === "inspector" ? (
               <div className="space-y-4">
                 {!clickedPos && (
                   <div
@@ -1127,7 +1179,7 @@ export default function App() {
                     </div>
                     <p className="leading-relaxed">{agbError.message}</p>
                     <p className="pt-1 text-[11px] opacity-85">
-                      {agbError.type === 'network' || agbError.type === 'backend-not-ready' ? 'Start the existing FastAPI service with the V5 raster loaded, then reconnect. No estimate has been substituted.' : 'Enable mapped tile footprints in Layers & Regions to find available coverage.'}
+                      {agbError.type === 'network' || agbError.type === 'backend-not-ready' ? 'Start the existing FastAPI service with the V6 raster loaded, then reconnect. No estimate has been substituted.' : 'Enable mapped tile footprints in Layers & Regions to find available coverage.'}
                     </p>
                   </div>
                 )}
@@ -1135,7 +1187,8 @@ export default function App() {
             ) : sideTab === "states" ? (
               /* States Table Tab */
               <div className="space-y-3">
-                <div className="state-controls"><select aria-label="Filter state coverage" value={coverageFilter} onChange={e=>setCoverageFilter(e.target.value)}><option value="ALL">All coverage</option><option value="COMPLETE">Complete label</option><option value="PARTIAL">Partial</option><option value="UNCOVERED">Uncovered</option></select><select aria-label="Sort states" value={stateSort} onChange={e=>setStateSort(e.target.value)}><option value="area">Tree-cover area ↓</option><option value="carbon">Carbon stock ↓</option><option value="name">State A–Z</option></select><UtilityButton disabled={!filteredStates.length} onClick={()=>downloadCSV('canopy-state-analysis.csv',filteredStates)}>Export CSV ↓</UtilityButton></div>
+                <p className="area-estimate-label">GEDI-calibrated, upper-range estimate; not field-verified. Totals describe mapped tree cover only, including plantations. Roots and soil carbon are excluded. {meta?.level_caveat}</p>
+                <div className="state-controls"><select aria-label="Filter state coverage" value={coverageFilter} onChange={e=>setCoverageFilter(e.target.value)}><option value="ALL">All coverage</option><option value="COMPLETE">Complete label</option><option value="PARTIAL">Partial</option><option value="UNCOVERED">Uncovered</option></select><select aria-label="Sort states" value={stateSort} onChange={e=>setStateSort(e.target.value)}><option value="area">Tree-cover area ↓</option><option value="carbon">Carbon stock ↓</option><option value="name">State A–Z</option></select><UtilityButton disabled={!filteredStates.length} onClick={()=>downloadCSV('canopy-state-analysis.csv',filteredStates.map(row=>({...row,data_version:dataVersionLabel,estimate_label:'GEDI-calibrated, upper-range estimate; not field-verified',coverage_note:'Totals are within mapped tree-cover area only',level_caveat:meta?.level_caveat||'GEDI-calibrated upper-range levels; independent references read lower; not field-verified.'})))}>Export CSV ↓</UtilityButton></div>
                 <div className="relative">
                   <span
                     className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2"
@@ -1159,7 +1212,7 @@ export default function App() {
                 </div>
 
                 <p className="text-[11px] leading-snug" style={{ color: "var(--ink-muted)" }}>
-                  {publishedStates ? "Published snapshot" : `Live ${dataVersionLabel} state records`} · {filteredStates.length} states/UTs.{" "}
+                  {publishedStates ? "Published V6 snapshot (API offline)" : `Live ${dataVersionLabel} state records`} · {filteredStates.length} states/UTs.{" "}
                   <strong>Note:</strong> Tree-cover area counts all ESA WorldCover tree cover, which can include plantations, orchards, and tree crops—not only natural forests.{" "}
                   <span className="italic">Carbon totals: GEDI-calibrated, upper-range estimate; not field-verified.</span>
                 </p>
